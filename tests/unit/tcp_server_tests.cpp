@@ -52,11 +52,6 @@ public:
     TestClient(const TestClient&) = delete;
     TestClient& operator=(const TestClient&) = delete;
 
-    void Send(std::string message) {
-        message += "\r\n";
-        SendRaw(message);
-    }
-
     void SendRaw(std::string_view message) {
         std::size_t sent = 0;
         while (sent < message.size()) {
@@ -179,18 +174,18 @@ TEST_F(WinsockTest, ServerStartsAndBindsAnAvailablePort) {
     EXPECT_NE(server.GetBoundPort(), 0);
 }
 
-TEST_F(WinsockTest, EchoesDataForMultipleSequentialClients) {
+TEST_F(WinsockTest, HandlesMultipleSequentialClients) {
     RunningServer server(logger_);
 
     {
         TestClient client(server.Port());
-        client.Send("Hello MiniRedis");
-        EXPECT_EQ(client.ReadLine(), "MiniRedis received: Hello MiniRedis");
+        client.SendRaw("*1\r\n$4\r\nPING\r\n");
+        EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
     }
     {
         TestClient client(server.Port());
-        client.Send("Second client");
-        EXPECT_EQ(client.ReadLine(), "MiniRedis received: Second client");
+        client.SendRaw("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n");
+        EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
     }
 
     server.Stop();
@@ -200,7 +195,33 @@ TEST_F(WinsockTest, EchoesDataForMultipleSequentialClients) {
     EXPECT_NO_THROW(restarted.Start());
 }
 
-TEST_F(WinsockTest, HandlesDisconnectedClientAndMultipleLines) {
+TEST_F(WinsockTest, ProcessesMultipleRequestsFromOneWrite) {
+    RunningServer server(logger_);
+    TestClient client(server.Port());
+
+    client.SendRaw("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n"
+                   "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n");
+
+    EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+    EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, ProcessesARequestFragmentedAcrossWrites) {
+    RunningServer server(logger_);
+    TestClient client(server.Port());
+
+    client.SendRaw("*2\r");
+    client.SendRaw("\n$4\r\nPI");
+    client.SendRaw("NG\r\n$4\r\nname\r\n");
+
+    EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, HandlesDisconnectedClientAndContinuesServing) {
     RunningServer server(logger_);
 
     {
@@ -208,14 +229,26 @@ TEST_F(WinsockTest, HandlesDisconnectedClientAndMultipleLines) {
     }
     {
         TestClient client(server.Port());
-        client.Send("first line");
-        EXPECT_EQ(client.ReadLine(), "MiniRedis received: first line");
-        client.Send("second line");
-        EXPECT_EQ(client.ReadLine(), "MiniRedis received: second line");
-        client.SendRaw("fragmented ");
-        client.SendRaw("message\r");
-        client.SendRaw("\n");
-        EXPECT_EQ(client.ReadLine(), "MiniRedis received: fragmented message");
+        client.SendRaw("*1\r\n$4\r\nPING\r\n");
+        EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+    }
+
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, ReturnsProtocolErrorForMalformedRequest) {
+    RunningServer server(logger_);
+    {
+        TestClient client(server.Port());
+        client.SendRaw("?invalid\r\n");
+        EXPECT_EQ(client.ReadLine(),
+                  "-ERR Protocol error: unsupported RESP type prefix");
+    }
+    {
+        TestClient client(server.Port());
+        client.SendRaw("*1\r\n$4\r\nPING\r\n");
+        EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
     }
 
     server.Stop();

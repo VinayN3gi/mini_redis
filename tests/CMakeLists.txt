@@ -9,6 +9,7 @@ FetchContent_MakeAvailable(googletest)
 
 add_executable(miniredis_tests
     unit/project_tests.cpp
+    unit/resp_tests.cpp
     unit/tcp_server_tests.cpp
 )
 target_link_libraries(miniredis_tests PRIVATE miniredis_server GTest::gtest_main)

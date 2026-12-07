@@ -1,13 +1,39 @@
 #include "server/client_handler.h"
 
+#include "protocol/resp_encoder.h"
+#include "protocol/resp_parser.h"
+#include "protocol/resp_types.h"
+
 #include <array>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace miniredis::server {
 namespace {
 
 constexpr long kSocketPollMicroseconds = 100000;
+
+bool ConvertCommand(const protocol::RespValue& value, protocol::Command& command,
+                    std::string& error) {
+    const auto* arguments = std::get_if<protocol::RespValue::Array>(&value.data);
+    if (arguments == nullptr || arguments->empty()) {
+        error = "ERR expected a non-empty array of bulk strings";
+        return false;
+    }
+
+    command.reserve(arguments->size());
+    for (const protocol::RespValue& argument : *arguments) {
+        const auto* bulk_string =
+            std::get_if<protocol::RespBulkString>(&argument.data);
+        if (bulk_string == nullptr || !bulk_string->value.has_value()) {
+            error = "ERR command arguments must be non-null bulk strings";
+            return false;
+        }
+        command.push_back(*bulk_string->value);
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -27,6 +53,8 @@ void ClientHandler::Handle() {
     logger_.Info("Client connected.");
     std::array<char, 1024> buffer{};
     std::string pending_data;
+    protocol::RESPParser parser;
+    protocol::RESPEncoder encoder;
 
     while (!shutdown_requested_.load(std::memory_order_relaxed)) {
         fd_set readable_sockets;
@@ -58,23 +86,38 @@ void ClientHandler::Handle() {
 
         pending_data.append(buffer.data(), static_cast<std::size_t>(received));
         std::size_t processed = 0;
-        while (true) {
-            const std::size_t line_end = pending_data.find('\n', processed);
-            if (line_end == std::string::npos) {
+        while (processed < pending_data.size()) {
+            const protocol::RespParseResult parse_result =
+                parser.Parse(std::string_view(pending_data).substr(processed));
+            if (parse_result.status == protocol::RespParseStatus::Incomplete) {
                 break;
             }
-
-            std::string message = pending_data.substr(processed, line_end - processed);
-            if (!message.empty() && message.back() == '\r') {
-                message.pop_back();
+            if (parse_result.status == protocol::RespParseStatus::Invalid) {
+                logger_.Warning("Invalid RESP request: " + parse_result.error);
+                const std::string response = encoder.Encode(protocol::RespValue{
+                    protocol::RespError{"ERR Protocol error: " + parse_result.error}});
+                SendAll(response.data(), response.size());
+                return;
             }
-            logger_.Info("Received from client: " + message);
 
-            const std::string response = "MiniRedis received: " + message + "\r\n";
+            processed += parse_result.bytes_consumed;
+            protocol::Command command;
+            std::string command_error;
+            protocol::RespValue response_value{
+                protocol::RespError{"ERR invalid command"}};
+            if (ConvertCommand(parse_result.value, command, command_error)) {
+                logger_.Info("Received RESP command.");
+                response_value.data =
+                    protocol::RespSimpleString{"COMMAND RECEIVED"};
+            } else {
+                response_value.data =
+                    protocol::RespError{std::move(command_error)};
+            }
+
+            const std::string response = encoder.Encode(response_value);
             if (!SendAll(response.data(), response.size())) {
                 return;
             }
-            processed = line_end + 1;
         }
 
         if (processed > 0) {

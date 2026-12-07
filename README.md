@@ -1,6 +1,6 @@
 # MiniRedis
 
-MiniRedis is a small, Redis-compatible persistent key-value database project being built from scratch in C++20. This initial phase establishes the Windows/MSVC project structure, build system, console logger, and application startup only.
+MiniRedis is a small Redis-compatible database being built from scratch in C++20. The current phase implements RESP2 parsing and encoding over the existing sequential Winsock server; database commands and persistence are not implemented yet.
 
 ## Technology stack
 
@@ -8,7 +8,7 @@ MiniRedis is a small, Redis-compatible persistent key-value database project bei
 - CMake
 - MSVC on Windows 10/11
 - GoogleTest for unit tests
-- Winsock2 is planned for a future networking phase
+- Winsock2 for TCP networking
 
 GoogleTest is fetched by CMake during configuration, so the first configure requires an internet connection.
 
@@ -37,7 +37,7 @@ For an optimized build, replace `Debug` with `Release`.
 .\build\Debug\miniredis.exe
 ```
 
-The application prints its banner, version, default server port, and startup message, then exits. It does not start a server.
+The application loads `config/server.conf`, listens on `127.0.0.1:6379` by default, and shuts down cleanly on Ctrl+C.
 
 ## Tests
 
@@ -47,9 +47,9 @@ ctest --test-dir build -C Debug --output-on-failure
 
 ## Current implementation status
 
-Implemented: project/build foundation, configuration-file loading, console logging, a sequential localhost TCP echo server, graceful Ctrl+C shutdown, and GoogleTest unit/integration tests.
+Implemented: project/build foundation, configuration-file loading, console logging, a sequential localhost TCP server, RESP2 parsing/encoding, graceful Ctrl+C shutdown, and GoogleTest unit/integration tests.
 
-Not implemented: Redis commands, RESP parsing, concurrent client handling, and persistence. The server binds to `127.0.0.1`; client connections are handled sequentially.
+Not implemented: Redis command semantics, concurrent client handling, and persistence. Each valid command request currently receives the temporary RESP simple string `+COMMAND RECEIVED`. RESP messages are limited to 64 MiB, arrays to 100,000 elements, and nesting to 64 levels. The server binds to `127.0.0.1`; clients are handled sequentially.
 
 The server reads `config/server.conf` relative to the working directory. Start it from the project root:
 
@@ -57,15 +57,26 @@ The server reads `config/server.conf` relative to the working directory. Start i
 .\build\Debug\miniredis.exe
 ```
 
-In another PowerShell terminal, send a newline-terminated message:
+In another PowerShell terminal, send a RESP2 `PING` array:
 
 ```powershell
 $client = [System.Net.Sockets.TcpClient]::new("127.0.0.1", 6379)
 $stream = $client.GetStream()
-$writer = [System.IO.StreamWriter]::new($stream)
-$writer.AutoFlush = $true
 $reader = [System.IO.StreamReader]::new($stream)
-$writer.WriteLine("Hello MiniRedis")
+$request = [System.Text.Encoding]::ASCII.GetBytes("*1`r`n`$4`r`nPING`r`n")
+$stream.Write($request, 0, $request.Length)
 $reader.ReadLine()
 $client.Close()
 ```
+
+Expected temporary response: `+COMMAND RECEIVED`.
+
+### redis-cli protocol check
+
+With `redis-cli` installed in WSL2 or another environment that can reach the Windows localhost listener, try:
+
+```sh
+redis-cli -h 127.0.0.1 -p 6379 PING
+```
+
+This verifies RESP2 connectivity only. MiniRedis does not implement Redis command semantics yet, so the response will be `COMMAND RECEIVED`, not Redis's `PONG`.
