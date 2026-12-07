@@ -1,0 +1,29 @@
+#include "server/config.h"
+#include "utils/logger.h"
+
+#include <gtest/gtest.h>
+
+TEST(ConfigurationTest, DefaultsMatchServerConfiguration) {
+    const miniredis::server::ServerConfig config{};
+
+    EXPECT_EQ(config.port, 6379);
+    EXPECT_EQ(config.max_clients, 100);
+    EXPECT_EQ(config.log_level, miniredis::utils::LogLevel::Info);
+    EXPECT_EQ(config.data_directory, std::filesystem::path{"./data"});
+}
+
+TEST(LoggerTest, CanBeInitializedAtConfiguredLogLevel) {
+    miniredis::utils::Logger logger;
+
+    EXPECT_FALSE(logger.IsInitialized());
+    logger.Initialize(miniredis::utils::LogLevel::Info);
+    EXPECT_TRUE(logger.IsInitialized());
+}
+
+TEST(ProjectInitializationTest, DefaultConfigurationCanInitializeLogger) {
+    const miniredis::server::ServerConfig config{};
+    miniredis::utils::Logger logger;
+
+    logger.Initialize(config.log_level);
+    EXPECT_TRUE(logger.IsInitialized());
+}

@@ -1,0 +1,16 @@
+#pragma once
+
+#include "utils/logger.h"
+
+#include <filesystem>
+
+namespace miniredis::server {
+
+struct ServerConfig {
+    unsigned short port{6379};
+    unsigned int max_clients{100};
+    utils::LogLevel log_level{utils::LogLevel::Info};
+    std::filesystem::path data_directory{"./data"};
+};
+
+}  // namespace miniredis::server

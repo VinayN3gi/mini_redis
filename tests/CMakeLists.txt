@@ -1,0 +1,22 @@
+include(FetchContent)
+
+set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    googletest
+    URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
+)
+FetchContent_MakeAvailable(googletest)
+
+add_executable(miniredis_tests
+    unit/project_tests.cpp
+)
+target_link_libraries(miniredis_tests PRIVATE miniredis_logger GTest::gtest_main)
+
+if(MSVC)
+    target_compile_options(miniredis_tests PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(miniredis_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+include(GoogleTest)
+gtest_discover_tests(miniredis_tests)
