@@ -9,8 +9,9 @@ FetchContent_MakeAvailable(googletest)
 
 add_executable(miniredis_tests
     unit/project_tests.cpp
+    unit/tcp_server_tests.cpp
 )
-target_link_libraries(miniredis_tests PRIVATE miniredis_logger GTest::gtest_main)
+target_link_libraries(miniredis_tests PRIVATE miniredis_server GTest::gtest_main)
 
 if(MSVC)
     target_compile_options(miniredis_tests PRIVATE /W4 /permissive-)
@@ -19,4 +20,6 @@ else()
 endif()
 
 include(GoogleTest)
-gtest_discover_tests(miniredis_tests)
+gtest_discover_tests(miniredis_tests
+    PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+)

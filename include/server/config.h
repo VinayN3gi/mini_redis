@@ -13,4 +13,6 @@ struct ServerConfig {
     std::filesystem::path data_directory{"./data"};
 };
 
+ServerConfig LoadServerConfig(const std::filesystem::path& file_path);
+
 }  // namespace miniredis::server

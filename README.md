@@ -47,6 +47,25 @@ ctest --test-dir build -C Debug --output-on-failure
 
 ## Current implementation status
 
-Implemented: project/build foundation, default server configuration values, console logging, basic application startup, and GoogleTest infrastructure.
+Implemented: project/build foundation, configuration-file loading, console logging, a sequential localhost TCP echo server, graceful Ctrl+C shutdown, and GoogleTest unit/integration tests.
 
-Not implemented: Redis commands, TCP networking, configuration-file parsing, and persistence. The sample `config/server.conf` documents the current defaults; the application currently uses the defaults in its C++ configuration type.
+Not implemented: Redis commands, RESP parsing, concurrent client handling, and persistence. The server binds to `127.0.0.1`; client connections are handled sequentially.
+
+The server reads `config/server.conf` relative to the working directory. Start it from the project root:
+
+```powershell
+.\build\Debug\miniredis.exe
+```
+
+In another PowerShell terminal, send a newline-terminated message:
+
+```powershell
+$client = [System.Net.Sockets.TcpClient]::new("127.0.0.1", 6379)
+$stream = $client.GetStream()
+$writer = [System.IO.StreamWriter]::new($stream)
+$writer.AutoFlush = $true
+$reader = [System.IO.StreamReader]::new($stream)
+$writer.WriteLine("Hello MiniRedis")
+$reader.ReadLine()
+$client.Close()
+```

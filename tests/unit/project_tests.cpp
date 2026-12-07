@@ -12,6 +12,16 @@ TEST(ConfigurationTest, DefaultsMatchServerConfiguration) {
     EXPECT_EQ(config.data_directory, std::filesystem::path{"./data"});
 }
 
+TEST(ConfigurationTest, LoadsValuesFromServerConfigFile) {
+    const auto config =
+        miniredis::server::LoadServerConfig("config/server.conf");
+
+    EXPECT_EQ(config.port, 6379);
+    EXPECT_EQ(config.max_clients, 100);
+    EXPECT_EQ(config.log_level, miniredis::utils::LogLevel::Info);
+    EXPECT_EQ(config.data_directory, std::filesystem::path{"./data"});
+}
+
 TEST(LoggerTest, CanBeInitializedAtConfiguredLogLevel) {
     miniredis::utils::Logger logger;
 

@@ -1,0 +1,110 @@
+#include "server/config.h"
+
+#include <charconv>
+#include <cctype>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace miniredis::server {
+namespace {
+
+std::string_view Trim(std::string_view value) {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+unsigned int ParseUnsigned(std::string_view value, const std::string& key,
+                           std::size_t line_number) {
+    unsigned int parsed_value = 0;
+    const auto result =
+        std::from_chars(value.data(), value.data() + value.size(), parsed_value);
+    if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) {
+        throw std::runtime_error("Invalid value for '" + key + "' on line " +
+                                 std::to_string(line_number) + ".");
+    }
+    return parsed_value;
+}
+
+utils::LogLevel ParseLogLevel(std::string_view value, std::size_t line_number) {
+    if (value == "DEBUG") {
+        return utils::LogLevel::Debug;
+    }
+    if (value == "INFO") {
+        return utils::LogLevel::Info;
+    }
+    if (value == "WARNING") {
+        return utils::LogLevel::Warning;
+    }
+    if (value == "ERROR") {
+        return utils::LogLevel::Error;
+    }
+    throw std::runtime_error("Invalid log_level on line " +
+                             std::to_string(line_number) + ".");
+}
+
+}  // namespace
+
+ServerConfig LoadServerConfig(const std::filesystem::path& file_path) {
+    std::ifstream config_file(file_path);
+    if (!config_file) {
+        throw std::runtime_error("Unable to open configuration file: " +
+                                 file_path.string());
+    }
+
+    ServerConfig config;
+    std::string line;
+    std::size_t line_number = 0;
+    while (std::getline(config_file, line)) {
+        ++line_number;
+        const std::string_view contents = Trim(line);
+        if (contents.empty() || contents.front() == '#') {
+            continue;
+        }
+
+        const std::size_t separator = contents.find('=');
+        if (separator == std::string_view::npos) {
+            throw std::runtime_error("Expected key=value on line " +
+                                     std::to_string(line_number) + ".");
+        }
+
+        const std::string_view key = Trim(contents.substr(0, separator));
+        const std::string_view value = Trim(contents.substr(separator + 1));
+        if (key == "port") {
+            const unsigned int port = ParseUnsigned(value, "port", line_number);
+            if (port == 0 || port > 65535) {
+                throw std::runtime_error("Port must be between 1 and 65535.");
+            }
+            config.port = static_cast<unsigned short>(port);
+        } else if (key == "max_clients") {
+            config.max_clients = ParseUnsigned(value, "max_clients", line_number);
+            if (config.max_clients == 0) {
+                throw std::runtime_error("max_clients must be greater than zero.");
+            }
+        } else if (key == "log_level") {
+            config.log_level = ParseLogLevel(value, line_number);
+        } else if (key == "data_directory") {
+            if (value.empty()) {
+                throw std::runtime_error("data_directory cannot be empty.");
+            }
+            config.data_directory = std::string(value);
+        } else {
+            throw std::runtime_error("Unknown configuration key on line " +
+                                     std::to_string(line_number) + ".");
+        }
+    }
+
+    if (config_file.bad()) {
+        throw std::runtime_error("Failed while reading configuration file: " +
+                                 file_path.string());
+    }
+    return config;
+}
+
+}  // namespace miniredis::server
