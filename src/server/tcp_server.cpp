@@ -1,5 +1,6 @@
 #include "server/tcp_server.h"
 
+#include "database/database.h"
 #include "server/client_handler.h"
 
 #include <string>
@@ -65,8 +66,9 @@ WinsockSession::~WinsockSession() {
     }
 }
 
-TCPServer::TCPServer(unsigned short port, utils::Logger& logger)
-    : logger_(logger), requested_port_(port) {}
+TCPServer::TCPServer(unsigned short port, utils::Logger& logger,
+                     database::Database& database)
+    : logger_(logger), database_(database), requested_port_(port) {}
 
 TCPServer::~TCPServer() {
     CloseListeningSocket();
@@ -149,7 +151,8 @@ void TCPServer::Run(const std::atomic_bool& shutdown_requested) {
                 continue;
             }
 
-            ClientHandler client(client_socket, logger_, shutdown_requested);
+            ClientHandler client(client_socket, logger_, database_,
+                                 shutdown_requested);
             client.Handle();
         }
     } catch (...) {

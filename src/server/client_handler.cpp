@@ -1,5 +1,6 @@
 #include "server/client_handler.h"
 
+#include "database/command_executor.h"
 #include "protocol/resp_encoder.h"
 #include "protocol/resp_parser.h"
 #include "protocol/resp_types.h"
@@ -38,9 +39,11 @@ bool ConvertCommand(const protocol::RespValue& value, protocol::Command& command
 }  // namespace
 
 ClientHandler::ClientHandler(SOCKET client_socket, utils::Logger& logger,
+                             database::Database& database,
                              const std::atomic_bool& shutdown_requested)
     : client_socket_(client_socket),
       logger_(logger),
+      database_(database),
       shutdown_requested_(shutdown_requested) {}
 
 ClientHandler::~ClientHandler() {
@@ -55,6 +58,7 @@ void ClientHandler::Handle() {
     std::string pending_data;
     protocol::RESPParser parser;
     protocol::RESPEncoder encoder;
+    database::CommandExecutor executor(database_);
 
     while (!shutdown_requested_.load(std::memory_order_relaxed)) {
         fd_set readable_sockets;
@@ -107,8 +111,7 @@ void ClientHandler::Handle() {
                 protocol::RespError{"ERR invalid command"}};
             if (ConvertCommand(parse_result.value, command, command_error)) {
                 logger_.Info("Received RESP command.");
-                response_value.data =
-                    protocol::RespSimpleString{"COMMAND RECEIVED"};
+                response_value = executor.Execute(command);
             } else {
                 response_value.data =
                     protocol::RespError{std::move(command_error)};

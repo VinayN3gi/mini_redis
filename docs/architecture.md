@@ -9,7 +9,9 @@ The initial project keeps the executable entry point, server configuration, and 
 - `include/protocol/resp_types.h` represents RESP2 simple strings, errors, integers, bulk strings, arrays, and null arrays.
 - `include/protocol/resp_parser.h` and `src/protocol/resp_parser.cpp` parse one RESP value incrementally, distinguishing incomplete input from malformed input and enforcing message, string, array, line, and nesting limits.
 - `include/protocol/resp_encoder.h` and `src/protocol/resp_encoder.cpp` encode RESP2 values independently of Winsock.
-- `include/server/client_handler.h` and `src/server/client_handler.cpp` own each client socket, buffer fragmented input, process all complete pipelined command arrays, and send RESP-encoded temporary acknowledgements.
-- `tests/` contains the separate GoogleTest target, including parser/encoder unit tests and localhost socket integration tests.
+- `include/database/hash_store.h` and `src/database/hash_store.cpp` store string keys and values in an `unordered_map`; `Database` is the small application-facing storage facade.
+- `include/database/command_executor.h` and `src/database/command_executor.cpp` validate and execute the supported commands without any socket dependencies.
+- `include/server/client_handler.h` and `src/server/client_handler.cpp` own each client socket, buffer fragmented input, execute every complete pipelined command array against the shared database, and send RESP-encoded replies.
+- `tests/` contains the separate GoogleTest target, including database, command executor, parser/encoder, and localhost integration tests.
 
-Redis command semantics, concurrent client handling, and persistence are intentionally outside this phase.
+Persistence, concurrent client handling, Redis databases, and unsupported commands/options are outside this phase.

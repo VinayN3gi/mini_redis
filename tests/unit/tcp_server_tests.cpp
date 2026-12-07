@@ -1,9 +1,13 @@
+#include "database/database.h"
 #include "server/tcp_server.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstdint>
 #include <exception>
+#include <initializer_list>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -52,6 +56,16 @@ public:
     TestClient(const TestClient&) = delete;
     TestClient& operator=(const TestClient&) = delete;
 
+    void SendCommand(std::initializer_list<std::string_view> arguments) {
+        std::string request = "*" + std::to_string(arguments.size()) + "\r\n";
+        for (const std::string_view argument : arguments) {
+            request += "$" + std::to_string(argument.size()) + "\r\n";
+            request.append(argument);
+            request.append("\r\n");
+        }
+        SendRaw(request);
+    }
+
     void SendRaw(std::string_view message) {
         std::size_t sent = 0;
         while (sent < message.size()) {
@@ -63,6 +77,35 @@ public:
             }
             sent += static_cast<std::size_t>(result);
         }
+    }
+
+    std::int64_t ReadInteger() {
+        const std::string line = ReadLine();
+        if (line.empty() || line.front() != ':') {
+            throw std::runtime_error("Expected a RESP integer response.");
+        }
+        return std::stoll(line.substr(1));
+    }
+
+    std::optional<std::string> ReadBulkString() {
+        const std::string header = ReadLine();
+        if (header == "$-1") {
+            return std::nullopt;
+        }
+        if (header.empty() || header.front() != '$') {
+            throw std::runtime_error("Expected a RESP bulk string response.");
+        }
+
+        const std::size_t length = std::stoull(header.substr(1));
+        std::string value(length, '\0');
+        ReadExact(value.data(), value.size());
+
+        char terminator[2]{};
+        ReadExact(terminator, sizeof(terminator));
+        if (terminator[0] != '\r' || terminator[1] != '\n') {
+            throw std::runtime_error("Bulk string response is missing CRLF.");
+        }
+        return value;
     }
 
     std::string ReadLine() {
@@ -84,6 +127,19 @@ public:
     }
 
 private:
+    void ReadExact(char* destination, std::size_t size) {
+        std::size_t received = 0;
+        while (received < size) {
+            const int result = recv(
+                socket_, destination + received,
+                static_cast<int>(size - received), 0);
+            if (result == SOCKET_ERROR || result == 0) {
+                throw std::runtime_error("Test client response read failed.");
+            }
+            received += static_cast<std::size_t>(result);
+        }
+    }
+
     SOCKET socket_{INVALID_SOCKET};
 };
 
@@ -111,7 +167,7 @@ private:
 class RunningServer {
 public:
     explicit RunningServer(miniredis::utils::Logger& logger)
-        : server_(0, logger) {
+        : server_(0, logger, database_) {
         server_.Start();
         thread_ = std::thread([this] {
             try {
@@ -146,6 +202,7 @@ public:
 
 private:
     std::atomic_bool shutdown_requested_{false};
+    miniredis::database::Database database_;
     miniredis::server::TCPServer server_;
     std::thread thread_;
     std::exception_ptr server_error_;
@@ -168,7 +225,8 @@ TEST(WinsockSessionTest, InitializesWinsockVersion22) {
 }
 
 TEST_F(WinsockTest, ServerStartsAndBindsAnAvailablePort) {
-    miniredis::server::TCPServer server(0, logger_);
+    miniredis::database::Database database;
+    miniredis::server::TCPServer server(0, logger_, database);
 
     ASSERT_NO_THROW(server.Start());
     EXPECT_NE(server.GetBoundPort(), 0);
@@ -179,19 +237,21 @@ TEST_F(WinsockTest, HandlesMultipleSequentialClients) {
 
     {
         TestClient client(server.Port());
-        client.SendRaw("*1\r\n$4\r\nPING\r\n");
-        EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+        client.SendCommand({"SET", "name", "Vinay"});
+        EXPECT_EQ(client.ReadLine(), "+OK");
     }
     {
         TestClient client(server.Port());
-        client.SendRaw("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n");
-        EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+        client.SendCommand({"GET", "name"});
+        EXPECT_EQ(client.ReadBulkString(), std::optional<std::string>{"Vinay"});
     }
 
     server.Stop();
     EXPECT_FALSE(server.HasError());
 
-    miniredis::server::TCPServer restarted(server.Port(), logger_);
+    miniredis::database::Database restarted_database;
+    miniredis::server::TCPServer restarted(server.Port(), logger_,
+                                           restarted_database);
     EXPECT_NO_THROW(restarted.Start());
 }
 
@@ -199,11 +259,15 @@ TEST_F(WinsockTest, ProcessesMultipleRequestsFromOneWrite) {
     RunningServer server(logger_);
     TestClient client(server.Port());
 
-    client.SendRaw("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n"
-                   "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n");
+    client.SendRaw("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n"
+                   "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n"
+                   "*2\r\n$3\r\nDEL\r\n$3\r\nkey\r\n"
+                   "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n");
 
-    EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
-    EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+    EXPECT_EQ(client.ReadLine(), "+OK");
+    EXPECT_EQ(client.ReadBulkString(), std::optional<std::string>{"value"});
+    EXPECT_EQ(client.ReadInteger(), 1);
+    EXPECT_FALSE(client.ReadBulkString().has_value());
     server.Stop();
     EXPECT_FALSE(server.HasError());
 }
@@ -212,11 +276,11 @@ TEST_F(WinsockTest, ProcessesARequestFragmentedAcrossWrites) {
     RunningServer server(logger_);
     TestClient client(server.Port());
 
-    client.SendRaw("*2\r");
-    client.SendRaw("\n$4\r\nPI");
-    client.SendRaw("NG\r\n$4\r\nname\r\n");
+    client.SendRaw("*3\r");
+    client.SendRaw("\n$3\r\nSET\r\n$4\r\nna");
+    client.SendRaw("me\r\n$5\r\nAlice\r\n");
 
-    EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+    EXPECT_EQ(client.ReadLine(), "+OK");
     server.Stop();
     EXPECT_FALSE(server.HasError());
 }
@@ -229,8 +293,8 @@ TEST_F(WinsockTest, HandlesDisconnectedClientAndContinuesServing) {
     }
     {
         TestClient client(server.Port());
-        client.SendRaw("*1\r\n$4\r\nPING\r\n");
-        EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+        client.SendCommand({"PING"});
+        EXPECT_EQ(client.ReadLine(), "+PONG");
     }
 
     server.Stop();
@@ -247,8 +311,8 @@ TEST_F(WinsockTest, ReturnsProtocolErrorForMalformedRequest) {
     }
     {
         TestClient client(server.Port());
-        client.SendRaw("*1\r\n$4\r\nPING\r\n");
-        EXPECT_EQ(client.ReadLine(), "+COMMAND RECEIVED");
+        client.SendCommand({"PING"});
+        EXPECT_EQ(client.ReadLine(), "+PONG");
     }
 
     server.Stop();
@@ -278,7 +342,9 @@ TEST_F(WinsockTest, ReportsBindFailureWhenPortIsAlreadyReserved) {
                           reinterpret_cast<sockaddr*>(&address), &address_length),
               SOCKET_ERROR);
 
-    miniredis::server::TCPServer server(ntohs(address.sin_port), logger_);
+    miniredis::database::Database database;
+    miniredis::server::TCPServer server(ntohs(address.sin_port), logger_,
+                                        database);
     EXPECT_THROW(server.Start(), std::runtime_error);
 }
 

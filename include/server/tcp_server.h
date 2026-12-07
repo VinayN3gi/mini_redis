@@ -5,6 +5,10 @@
 #include <atomic>
 #include <winsock2.h>
 
+namespace miniredis::database {
+class Database;
+}
+
 namespace miniredis::server {
 
 class WinsockSession {
@@ -21,7 +25,8 @@ private:
 
 class TCPServer {
 public:
-    TCPServer(unsigned short port, utils::Logger& logger);
+    TCPServer(unsigned short port, utils::Logger& logger,
+              database::Database& database);
     ~TCPServer();
 
     TCPServer(const TCPServer&) = delete;
@@ -37,6 +42,7 @@ private:
 
     WinsockSession winsock_session_;
     utils::Logger& logger_;
+    database::Database& database_;
     unsigned short requested_port_;
     unsigned short bound_port_{0};
     SOCKET listening_socket_{INVALID_SOCKET};

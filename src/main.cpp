@@ -1,3 +1,4 @@
+#include "database/database.h"
 #include "server/tcp_server.h"
 #include "server/config.h"
 #include "utils/logger.h"
@@ -60,7 +61,8 @@ int main() {
         logger.Initialize(config.log_level);
 
         ConsoleControlHandler console_control_handler;
-        miniredis::server::TCPServer server(config.port, logger);
+        miniredis::database::Database database;
+        miniredis::server::TCPServer server(config.port, logger, database);
         server.Start();
 
         std::cout << "Server port: " << server.GetBoundPort() << '\n';

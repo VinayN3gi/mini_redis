@@ -21,13 +21,26 @@ add_library(miniredis_protocol
 )
 target_include_directories(miniredis_protocol PUBLIC include)
 
+add_library(miniredis_database
+    src/database/command_executor.cpp
+    src/database/database.cpp
+    src/database/hash_store.cpp
+)
+target_include_directories(miniredis_database PUBLIC include)
+target_link_libraries(miniredis_database PUBLIC miniredis_protocol)
+
 add_library(miniredis_server
     src/server/client_handler.cpp
     src/server/config.cpp
     src/server/tcp_server.cpp
 )
 target_include_directories(miniredis_server PUBLIC include)
-target_link_libraries(miniredis_server PUBLIC miniredis_logger miniredis_protocol ws2_32)
+target_link_libraries(miniredis_server PUBLIC
+    miniredis_database
+    miniredis_logger
+    miniredis_protocol
+    ws2_32
+)
 
 add_executable(miniredis
     src/main.cpp
@@ -37,11 +50,13 @@ target_link_libraries(miniredis PRIVATE miniredis_server)
 if(MSVC)
     target_compile_options(miniredis_logger PRIVATE /W4 /permissive-)
     target_compile_options(miniredis_protocol PRIVATE /W4 /permissive-)
+    target_compile_options(miniredis_database PRIVATE /W4 /permissive-)
     target_compile_options(miniredis_server PRIVATE /W4 /permissive-)
     target_compile_options(miniredis PRIVATE /W4 /permissive-)
 else()
     target_compile_options(miniredis_logger PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis_protocol PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(miniredis_database PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis_server PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis PRIVATE -Wall -Wextra -Wpedantic)
 endif()

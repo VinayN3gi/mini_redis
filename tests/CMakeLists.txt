@@ -8,6 +8,8 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(googletest)
 
 add_executable(miniredis_tests
+    unit/command_executor_tests.cpp
+    unit/database_tests.cpp
     unit/project_tests.cpp
     unit/resp_tests.cpp
     unit/tcp_server_tests.cpp
