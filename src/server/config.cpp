@@ -87,6 +87,14 @@ ServerConfig LoadServerConfig(const std::filesystem::path& file_path) {
             if (config.max_clients == 0) {
                 throw std::runtime_error("max_clients must be greater than zero.");
             }
+        } else if (key == "expiration_cleanup_interval_ms") {
+            config.expiration_cleanup_interval_ms =
+                ParseUnsigned(value, "expiration_cleanup_interval_ms",
+                              line_number);
+            if (config.expiration_cleanup_interval_ms == 0) {
+                throw std::runtime_error(
+                    "expiration_cleanup_interval_ms must be greater than zero.");
+            }
         } else if (key == "log_level") {
             config.log_level = ParseLogLevel(value, line_number);
         } else if (key == "data_directory") {

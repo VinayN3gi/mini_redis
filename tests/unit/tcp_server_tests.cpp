@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <initializer_list>
@@ -281,6 +282,32 @@ TEST_F(WinsockTest, ProcessesARequestFragmentedAcrossWrites) {
     client.SendRaw("me\r\n$5\r\nAlice\r\n");
 
     EXPECT_EQ(client.ReadLine(), "+OK");
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, ExpiresKeysThroughTheTcpServer) {
+    using namespace std::chrono_literals;
+    RunningServer server(logger_);
+    TestClient client(server.Port());
+
+    client.SendCommand({"SET", "session", "Vinay", "EX", "1"});
+    EXPECT_EQ(client.ReadLine(), "+OK");
+    client.SendCommand({"GET", "session"});
+    EXPECT_EQ(client.ReadBulkString(), std::optional<std::string>{"Vinay"});
+    client.SendCommand({"TTL", "session"});
+    const std::int64_t ttl = client.ReadInteger();
+    EXPECT_GE(ttl, 0);
+    EXPECT_LE(ttl, 1);
+
+    std::this_thread::sleep_for(1100ms);
+    client.SendCommand({"GET", "session"});
+    EXPECT_FALSE(client.ReadBulkString().has_value());
+    client.SendCommand({"EXISTS", "session"});
+    EXPECT_EQ(client.ReadInteger(), 0);
+    client.SendCommand({"TTL", "session"});
+    EXPECT_EQ(client.ReadInteger(), -2);
+
     server.Stop();
     EXPECT_FALSE(server.HasError());
 }

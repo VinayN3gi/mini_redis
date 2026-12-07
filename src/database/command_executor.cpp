@@ -1,8 +1,11 @@
 #include "database/command_executor.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -41,6 +44,23 @@ protocol::RespValue WrongArgumentCount(std::string_view command) {
                  "' command");
 }
 
+bool ParseInteger(std::string_view value, std::int64_t& result) {
+    if (value.empty()) {
+        return false;
+    }
+    const auto [end, error] =
+        std::from_chars(value.data(), value.data() + value.size(), result);
+    return error == std::errc{} && end == value.data() + value.size();
+}
+
+protocol::RespValue InvalidInteger() {
+    return Error("ERR value is not an integer or out of range");
+}
+
+protocol::RespValue InvalidExpireTime() {
+    return Error("ERR invalid expire time");
+}
+
 }  // namespace
 
 CommandExecutor::CommandExecutor(Database& database) : database_(database) {}
@@ -56,10 +76,33 @@ protocol::RespValue CommandExecutor::Execute(
         if (command.size() < 3) {
             return WrongArgumentCount(command.front());
         }
-        if (command.size() > 3) {
+        if (command.size() == 3) {
+            database_.Set(command[1], command[2]);
+            return SimpleString("OK");
+        }
+        if (command.size() != 5) {
             return Error("ERR syntax error");
         }
-        database_.Set(command[1], command[2]);
+        const std::string option = NormalizeCommandName(command[3]);
+        if (option != "EX" && option != "PX") {
+            return Error("ERR syntax error");
+        }
+        std::int64_t duration = 0;
+        if (!ParseInteger(command[4], duration)) {
+            return InvalidInteger();
+        }
+        if (duration <= 0 ||
+            (option == "EX" &&
+             duration > std::numeric_limits<std::int64_t>::max() / 1000)) {
+            return Error("ERR invalid expire time in 'set' command");
+        }
+        if (option == "EX") {
+            duration *= 1000;
+        }
+        if (!database_.Set(command[1], command[2],
+                           std::chrono::milliseconds{duration})) {
+            return Error("ERR invalid expire time in 'set' command");
+        }
         return SimpleString("OK");
     }
 
@@ -122,6 +165,48 @@ protocol::RespValue CommandExecutor::Execute(
             return protocol::RespBulkString{command[1]};
         }
         return WrongArgumentCount(command.front());
+    }
+
+    if (name == "EXPIRE" || name == "PEXPIRE") {
+        if (command.size() != 3) {
+            return WrongArgumentCount(command.front());
+        }
+        std::int64_t duration = 0;
+        if (!ParseInteger(command[2], duration)) {
+            return InvalidInteger();
+        }
+        if (name == "EXPIRE") {
+            if (duration <= 0) {
+                duration = 0;
+            } else if (duration >
+                       std::numeric_limits<std::int64_t>::max() / 1000) {
+                return Error("ERR invalid expire time");
+            } else {
+                duration *= 1000;
+            }
+        }
+        const std::optional<bool> result = database_.Expire(
+            command[1], std::chrono::milliseconds{duration});
+        if (!result.has_value()) {
+            return InvalidExpireTime();
+        }
+        return static_cast<std::int64_t>(*result ? 1 : 0);
+    }
+
+    if (name == "TTL" || name == "PTTL") {
+        if (command.size() != 2) {
+            return WrongArgumentCount(command.front());
+        }
+        return name == "TTL"
+                   ? database_.TtlSeconds(command[1])
+                   : database_.TtlMilliseconds(command[1]);
+    }
+
+    if (name == "PERSIST") {
+        if (command.size() != 2) {
+            return WrongArgumentCount(command.front());
+        }
+        return static_cast<std::int64_t>(database_.Persist(command[1]) ? 1 : 0);
     }
 
     return Error("ERR unknown command");

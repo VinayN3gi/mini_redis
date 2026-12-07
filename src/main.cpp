@@ -4,6 +4,7 @@
 #include "utils/logger.h"
 
 #include <atomic>
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 #include <windows.h>
@@ -61,7 +62,8 @@ int main() {
         logger.Initialize(config.log_level);
 
         ConsoleControlHandler console_control_handler;
-        miniredis::database::Database database;
+        miniredis::database::Database database{
+            std::chrono::milliseconds{config.expiration_cleanup_interval_ms}};
         miniredis::server::TCPServer server(config.port, logger, database);
         server.Start();
 

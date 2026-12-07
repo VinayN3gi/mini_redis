@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <initializer_list>
 #include <string>
 
@@ -135,6 +136,77 @@ TEST_F(CommandExecutorTest, ValidatesArgumentCountsAndUnsupportedOptions) {
               "ERR syntax error");
     EXPECT_EQ(std::get<miniredis::protocol::RespError>(flush_option.data).message,
               "ERR syntax error");
+}
+
+TEST_F(CommandExecutorTest, ExpiresKeysAndReportsTtlValues) {
+    Run({"SET", "seconds", "value"});
+    Run({"SET", "milliseconds", "value"});
+
+    EXPECT_EQ(std::get<std::int64_t>(Run({"EXPIRE", "seconds", "30"}).data), 1);
+    EXPECT_EQ(
+        std::get<std::int64_t>(Run({"PEXPIRE", "milliseconds", "30000"}).data),
+        1);
+    EXPECT_GT(std::get<std::int64_t>(Run({"TTL", "seconds"}).data), 0);
+    EXPECT_GT(std::get<std::int64_t>(Run({"PTTL", "milliseconds"}).data), 0);
+    EXPECT_EQ(std::get<std::int64_t>(Run({"TTL", "missing"}).data), -2);
+    EXPECT_EQ(std::get<std::int64_t>(Run({"PTTL", "missing"}).data), -2);
+    const auto ttl = std::get<std::int64_t>(Run({"TTL", "seconds"}).data);
+    EXPECT_GE(ttl, 29);
+    EXPECT_LE(ttl, 30);
+}
+
+TEST_F(CommandExecutorTest, PersistsAndExpiresKeys) {
+    Run({"SET", "key", "value", "PX", "30000"});
+
+    EXPECT_EQ(std::get<std::int64_t>(Run({"PERSIST", "key"}).data), 1);
+    EXPECT_EQ(std::get<std::int64_t>(Run({"TTL", "key"}).data), -1);
+    EXPECT_EQ(std::get<std::int64_t>(Run({"PERSIST", "key"}).data), 0);
+    EXPECT_EQ(std::get<std::int64_t>(Run({"EXPIRE", "key", "0"}).data), 1);
+    EXPECT_EQ(std::get<std::int64_t>(Run({"TTL", "key"}).data), -2);
+    EXPECT_EQ(std::get<std::int64_t>(Run({"DEL", "key"}).data), 0);
+}
+
+TEST_F(CommandExecutorTest, SupportsSetExpirationOptionsAndClearsOldTtl) {
+    EXPECT_EQ(std::get<miniredis::protocol::RespSimpleString>(
+                  Run({"SET", "key", "first", "EX", "30"}).data)
+                  .value,
+              "OK");
+    EXPECT_GT(std::get<std::int64_t>(Run({"PTTL", "key"}).data), 0);
+    EXPECT_EQ(std::get<miniredis::protocol::RespSimpleString>(
+                  Run({"SET", "key", "second", "PX", "30000"}).data)
+                  .value,
+              "OK");
+    const auto remaining = std::get<std::int64_t>(Run({"PTTL", "key"}).data);
+    EXPECT_GT(remaining, 29900);
+    EXPECT_LE(remaining, 30000);
+    Run({"SET", "key", "persistent"});
+    EXPECT_EQ(std::get<std::int64_t>(Run({"TTL", "key"}).data), -1);
+    EXPECT_EQ(std::get<miniredis::protocol::RespBulkString>(
+                  Run({"GET", "key"}).data)
+                  .value,
+              "persistent");
+}
+
+TEST_F(CommandExecutorTest, RejectsInvalidExpirationArgumentsAndSetOptions) {
+    Run({"SET", "key", "value"});
+    const auto invalid_expire = Run({"EXPIRE", "key", "later"});
+    const auto invalid_pexpire =
+        Run({"PEXPIRE", "key", "9223372036854775807"});
+    const auto invalid_set_duration = Run({"SET", "key", "value", "PX", "0"});
+    const auto conflicting_options =
+        Run({"SET", "key", "value", "EX", "2", "PX", "2000"});
+    const auto missing_set_option_value = Run({"SET", "key", "value", "EX"});
+
+    EXPECT_TRUE(std::holds_alternative<miniredis::protocol::RespError>(
+        invalid_expire.data));
+    EXPECT_TRUE(std::holds_alternative<miniredis::protocol::RespError>(
+        invalid_pexpire.data));
+    EXPECT_TRUE(std::holds_alternative<miniredis::protocol::RespError>(
+        invalid_set_duration.data));
+    EXPECT_TRUE(std::holds_alternative<miniredis::protocol::RespError>(
+        conflicting_options.data));
+    EXPECT_TRUE(std::holds_alternative<miniredis::protocol::RespError>(
+        missing_set_option_value.data));
 }
 
 }  // namespace

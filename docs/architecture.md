@@ -9,9 +9,10 @@ The initial project keeps the executable entry point, server configuration, and 
 - `include/protocol/resp_types.h` represents RESP2 simple strings, errors, integers, bulk strings, arrays, and null arrays.
 - `include/protocol/resp_parser.h` and `src/protocol/resp_parser.cpp` parse one RESP value incrementally, distinguishing incomplete input from malformed input and enforcing message, string, array, line, and nesting limits.
 - `include/protocol/resp_encoder.h` and `src/protocol/resp_encoder.cpp` encode RESP2 values independently of Winsock.
-- `include/database/hash_store.h` and `src/database/hash_store.cpp` store string keys and values in an `unordered_map`; `Database` is the small application-facing storage facade.
-- `include/database/command_executor.h` and `src/database/command_executor.cpp` validate and execute the supported commands without any socket dependencies.
+- `include/database/hash_store.h` and `src/database/hash_store.cpp` store string keys and values in an `unordered_map`. `Database` owns separate expiration metadata keyed by the same strings and uses `steady_clock` deadlines.
+- `Database` protects the value store and expiration metadata with one mutex. The expiration worker uses that same mutex while scanning only the expiration metadata; database operations also lazily remove an expired key before reporting it. Its condition variable wakes the worker for orderly shutdown, and destruction joins the worker before releasing database state. Its scan interval is configurable with `expiration_cleanup_interval_ms` in `config/server.conf` (100 ms by default).
+- `include/database/command_executor.h` and `src/database/command_executor.cpp` validate and execute the supported commands without any socket dependencies, including EXPIRE, PEXPIRE, TTL, PTTL, PERSIST, and SET EX/PX.
 - `include/server/client_handler.h` and `src/server/client_handler.cpp` own each client socket, buffer fragmented input, execute every complete pipelined command array against the shared database, and send RESP-encoded replies.
 - `tests/` contains the separate GoogleTest target, including database, command executor, parser/encoder, and localhost integration tests.
 
-Persistence, concurrent client handling, Redis databases, and unsupported commands/options are outside this phase.
+Disk persistence, concurrent client handling, Redis databases, and unsupported commands/options are outside this phase. Expiration deadlines exist only for the lifetime of the process.

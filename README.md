@@ -1,6 +1,6 @@
 # MiniRedis
 
-MiniRedis is a small Redis-compatible database being built from scratch in C++20. It currently provides a sequential Winsock server, RESP2 parsing/encoding, and a basic in-memory string key-value database with core commands.
+MiniRedis is a small Redis-compatible database being built from scratch in C++20. It currently provides a sequential Winsock server, RESP2 parsing/encoding, an in-memory string key-value database, and key expiration.
 
 ## Technology stack
 
@@ -47,9 +47,11 @@ ctest --test-dir build -C Debug --output-on-failure
 
 ## Current implementation status
 
-Implemented: project/build foundation, configuration-file loading, console logging, a sequential localhost TCP server, RESP2 parsing/encoding, in-memory string storage, SET/GET/DEL/EXISTS/TYPE/DBSIZE/FLUSHDB/PING, graceful Ctrl+C shutdown, and GoogleTest unit/integration tests.
+Implemented: project/build foundation, configuration-file loading, console logging, a sequential localhost TCP server, RESP2 parsing/encoding, in-memory string storage, SET/GET/DEL/EXISTS/TYPE/DBSIZE/FLUSHDB/PING, EXPIRE/PEXPIRE/TTL/PTTL/PERSIST, SET EX/PX, automatic expiration cleanup, graceful Ctrl+C shutdown, and GoogleTest unit/integration tests.
 
-Not implemented: persistence, concurrent client handling, Redis databases beyond the single in-memory database, and broader Redis options/commands. RESP messages are limited to 64 MiB, arrays to 100,000 elements, and nesting to 64 levels. The server binds to `127.0.0.1`; clients are handled sequentially.
+Not implemented: disk persistence, concurrent client handling, Redis databases beyond the single in-memory database, and broader Redis options/commands. Expiration uses the process-local monotonic clock and is not preserved across restarts. RESP messages are limited to 64 MiB, arrays to 100,000 elements, and nesting to 64 levels. The server binds to `127.0.0.1`; clients are handled sequentially.
+
+The background expiration scan interval is configurable with `expiration_cleanup_interval_ms` in `config/server.conf` and defaults to 100 ms.
 
 The server reads `config/server.conf` relative to the working directory. Start it from the project root:
 
@@ -72,10 +74,14 @@ wsl redis-cli -h 127.0.0.1 -p 6379 DBSIZE
 wsl redis-cli -h 127.0.0.1 -p 6379 TYPE name
 wsl redis-cli -h 127.0.0.1 -p 6379 FLUSHDB
 wsl redis-cli -h 127.0.0.1 -p 6379 DBSIZE
+wsl redis-cli -h 127.0.0.1 -p 6379 SET session Vinay EX 2
+wsl redis-cli -h 127.0.0.1 -p 6379 TTL session
+wsl redis-cli -h 127.0.0.1 -p 6379 PTTL session
+wsl redis-cli -h 127.0.0.1 -p 6379 PERSIST session
 wsl redis-cli --no-raw -h 127.0.0.1 -p 6379 GET nonexistent
 ```
 
-Expected results include `PONG`, `OK`, `Vinay`, integer counts, `string`, and `(nil)` for the missing key. A PowerShell-only protocol check can send a RESP2 `PING` array:
+Use `EXPIRE key seconds`, `PEXPIRE key milliseconds`, `TTL key`, `PTTL key`, and `PERSIST key` to manage expiration. Expected results include `PONG`, `OK`, `Vinay`, integer counts, `string`, TTL values of `-1` for persistent keys and `-2` for missing/expired keys, and `(nil)` for a missing GET. A PowerShell-only protocol check can send a RESP2 `PING` array:
 
 ```powershell
 $client = [System.Net.Sockets.TcpClient]::new("127.0.0.1", 6379)
