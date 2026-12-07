@@ -3,8 +3,11 @@
 #include "database/database.h"
 #include "server/client_handler.h"
 
-#include <string>
+#include <exception>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace miniredis::server {
 namespace {
@@ -43,6 +46,34 @@ private:
     SOCKET socket_;
 };
 
+class ActiveClientGuard {
+public:
+    explicit ActiveClientGuard(std::atomic<std::size_t>& active_clients)
+        : active_clients_(active_clients) {}
+
+    ~ActiveClientGuard() {
+        active_clients_.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    ActiveClientGuard(const ActiveClientGuard&) = delete;
+    ActiveClientGuard& operator=(const ActiveClientGuard&) = delete;
+
+private:
+    std::atomic<std::size_t>& active_clients_;
+};
+
+bool ConfigureClientSocket(SOCKET socket) {
+    constexpr DWORD kSocketTimeoutMilliseconds = 5000;
+    if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
+                   reinterpret_cast<const char*>(&kSocketTimeoutMilliseconds),
+                   sizeof(kSocketTimeoutMilliseconds)) == SOCKET_ERROR) {
+        return false;
+    }
+    return setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
+                      reinterpret_cast<const char*>(&kSocketTimeoutMilliseconds),
+                      sizeof(kSocketTimeoutMilliseconds)) != SOCKET_ERROR;
+}
+
 }  // namespace
 
 WinsockSession::WinsockSession() {
@@ -67,16 +98,35 @@ WinsockSession::~WinsockSession() {
 }
 
 TCPServer::TCPServer(unsigned short port, utils::Logger& logger,
-                     database::Database& database)
-    : logger_(logger), database_(database), requested_port_(port) {}
+                     database::Database& database,
+                     std::size_t worker_threads,
+                     std::size_t max_clients,
+                     std::size_t max_pending_connections)
+    : logger_(logger),
+      database_(database),
+      requested_port_(port),
+      max_clients_(max_clients),
+      thread_pool_(worker_threads, max_pending_connections,
+                   [this](std::exception_ptr error) {
+                       LogTaskFailure(std::move(error));
+                   }) {
+    if (max_clients_ == 0) {
+        throw std::invalid_argument("Maximum client count must be positive.");
+    }
+}
 
 TCPServer::~TCPServer() {
+    client_shutdown_requested_.store(true, std::memory_order_relaxed);
     CloseListeningSocket();
+    thread_pool_.Shutdown();
 }
 
 void TCPServer::Start() {
     if (started_) {
         throw std::logic_error("TCP server has already been started.");
+    }
+    if (client_shutdown_requested_.load(std::memory_order_relaxed)) {
+        throw std::logic_error("TCP server cannot be restarted after shutdown.");
     }
 
     ScopedSocket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -122,7 +172,8 @@ void TCPServer::Run(const std::atomic_bool& shutdown_requested) {
     }
 
     try {
-        while (!shutdown_requested.load(std::memory_order_relaxed)) {
+        while (!shutdown_requested.load(std::memory_order_relaxed) &&
+               !client_shutdown_requested_.load(std::memory_order_relaxed)) {
             fd_set readable_sockets;
             FD_ZERO(&readable_sockets);
             FD_SET(listening_socket_, &readable_sockets);
@@ -136,7 +187,8 @@ void TCPServer::Run(const std::atomic_bool& shutdown_requested) {
             if (ready == SOCKET_ERROR) {
                 throw WinsockFailure("select", WSAGetLastError());
             }
-            if (shutdown_requested.load(std::memory_order_relaxed)) {
+            if (shutdown_requested.load(std::memory_order_relaxed) ||
+                client_shutdown_requested_.load(std::memory_order_relaxed)) {
                 break;
             }
 
@@ -150,18 +202,15 @@ void TCPServer::Run(const std::atomic_bool& shutdown_requested) {
                                 std::to_string(WSAGetLastError()) + ".");
                 continue;
             }
-
-            ClientHandler client(client_socket, logger_, database_,
-                                 shutdown_requested);
-            client.Handle();
+            DispatchClient(client_socket);
         }
     } catch (...) {
-        CloseListeningSocket();
+        StopClientHandling();
         started_ = false;
         throw;
     }
 
-    CloseListeningSocket();
+    StopClientHandling();
     started_ = false;
     logger_.Info("TCP server stopped.");
 }
@@ -174,6 +223,74 @@ void TCPServer::CloseListeningSocket() noexcept {
     if (listening_socket_ != INVALID_SOCKET) {
         closesocket(listening_socket_);
         listening_socket_ = INVALID_SOCKET;
+    }
+}
+
+void TCPServer::DispatchClient(SOCKET client_socket) {
+    ScopedSocket accepted_socket(client_socket);
+    if (!ConfigureClientSocket(accepted_socket.Get())) {
+        logger_.Warning("Unable to configure accepted client socket; closing it. "
+                        "Winsock error " +
+                        std::to_string(WSAGetLastError()) + ".");
+        return;
+    }
+    if (!ReserveClientSlot()) {
+        logger_.Warning("Maximum client count reached; rejecting connection.");
+        return;
+    }
+
+    bool slot_reserved = true;
+    try {
+        auto client = std::make_shared<ClientHandler>(
+            accepted_socket.Get(), logger_, database_,
+            client_shutdown_requested_);
+        accepted_socket.Release();
+
+        const bool submitted = thread_pool_.Submit([this, client] {
+            ActiveClientGuard active_client_guard(active_clients_);
+            client->Handle();
+        });
+        slot_reserved = !submitted;
+        if (!submitted) {
+            active_clients_.fetch_sub(1, std::memory_order_relaxed);
+            slot_reserved = false;
+            logger_.Warning("Pending connection queue is full; rejecting "
+                            "connection.");
+        }
+    } catch (...) {
+        if (slot_reserved) {
+            active_clients_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        throw;
+    }
+}
+
+bool TCPServer::ReserveClientSlot() noexcept {
+    std::size_t active = active_clients_.load(std::memory_order_relaxed);
+    while (active < max_clients_) {
+        if (active_clients_.compare_exchange_weak(
+                active, active + 1, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TCPServer::StopClientHandling() {
+    client_shutdown_requested_.store(true, std::memory_order_relaxed);
+    CloseListeningSocket();
+    thread_pool_.Shutdown();
+}
+
+void TCPServer::LogTaskFailure(std::exception_ptr error) {
+    try {
+        if (error != nullptr) {
+            std::rethrow_exception(error);
+        }
+    } catch (const std::exception& exception) {
+        logger_.Error("Client worker failed: " + std::string(exception.what()));
+    } catch (...) {
+        logger_.Error("Client worker failed with a non-standard exception.");
     }
 }
 

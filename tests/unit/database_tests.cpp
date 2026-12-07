@@ -171,6 +171,9 @@ TEST(DatabaseTest, SerializesConcurrentOperationsWithExpirationCleanup) {
             static_cast<void>(database.Exists(key));
             static_cast<void>(database.TtlMilliseconds(key));
             static_cast<void>(database.Size());
+            if (index % 25 == 0) {
+                database.Clear();
+            }
         }
     });
 

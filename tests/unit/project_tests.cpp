@@ -8,6 +8,8 @@ TEST(ConfigurationTest, DefaultsMatchServerConfiguration) {
 
     EXPECT_EQ(config.port, 6379);
     EXPECT_EQ(config.max_clients, 100);
+    EXPECT_EQ(config.worker_threads, 4);
+    EXPECT_EQ(config.max_pending_connections, 100);
     EXPECT_EQ(config.expiration_cleanup_interval_ms, 100);
     EXPECT_EQ(config.log_level, miniredis::utils::LogLevel::Info);
     EXPECT_EQ(config.data_directory, std::filesystem::path{"./data"});
@@ -19,6 +21,8 @@ TEST(ConfigurationTest, LoadsValuesFromServerConfigFile) {
 
     EXPECT_EQ(config.port, 6379);
     EXPECT_EQ(config.max_clients, 100);
+    EXPECT_EQ(config.worker_threads, 4);
+    EXPECT_EQ(config.max_pending_connections, 100);
     EXPECT_EQ(config.expiration_cleanup_interval_ms, 100);
     EXPECT_EQ(config.log_level, miniredis::utils::LogLevel::Info);
     EXPECT_EQ(config.data_directory, std::filesystem::path{"./data"});

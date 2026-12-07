@@ -1,4 +1,5 @@
 #include "server/config.h"
+#include "server/thread_pool.h"
 
 #include <charconv>
 #include <cctype>
@@ -86,6 +87,27 @@ ServerConfig LoadServerConfig(const std::filesystem::path& file_path) {
             config.max_clients = ParseUnsigned(value, "max_clients", line_number);
             if (config.max_clients == 0) {
                 throw std::runtime_error("max_clients must be greater than zero.");
+            }
+        } else if (key == "worker_threads") {
+            config.worker_threads = ParseUnsigned(value, "worker_threads",
+                                                  line_number);
+            if (config.worker_threads == 0) {
+                throw std::runtime_error("worker_threads must be greater than zero.");
+            }
+            if (config.worker_threads > kMaximumWorkerThreads) {
+                throw std::runtime_error(
+                    "worker_threads exceeds the supported maximum.");
+            }
+        } else if (key == "max_pending_connections") {
+            config.max_pending_connections =
+                ParseUnsigned(value, "max_pending_connections", line_number);
+            if (config.max_pending_connections == 0) {
+                throw std::runtime_error(
+                    "max_pending_connections must be greater than zero.");
+            }
+            if (config.max_pending_connections > kMaximumPendingTasks) {
+                throw std::runtime_error(
+                    "max_pending_connections exceeds the supported maximum.");
             }
         } else if (key == "expiration_cleanup_interval_ms") {
             config.expiration_cleanup_interval_ms =

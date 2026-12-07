@@ -1,6 +1,6 @@
 # MiniRedis
 
-MiniRedis is a small Redis-compatible database being built from scratch in C++20. It currently provides a sequential Winsock server, RESP2 parsing/encoding, an in-memory string key-value database, and key expiration.
+MiniRedis is a small Redis-compatible database being built from scratch in C++20. It currently provides a bounded concurrent Winsock server, RESP2 parsing/encoding, an in-memory string key-value database, and key expiration.
 
 ## Technology stack
 
@@ -47,11 +47,13 @@ ctest --test-dir build -C Debug --output-on-failure
 
 ## Current implementation status
 
-Implemented: project/build foundation, configuration-file loading, console logging, a sequential localhost TCP server, RESP2 parsing/encoding, in-memory string storage, SET/GET/DEL/EXISTS/TYPE/DBSIZE/FLUSHDB/PING, EXPIRE/PEXPIRE/TTL/PTTL/PERSIST, SET EX/PX, automatic expiration cleanup, graceful Ctrl+C shutdown, and GoogleTest unit/integration tests.
+Implemented: project/build foundation, configuration-file loading, console logging, a bounded worker-thread TCP server, RESP2 parsing/encoding, in-memory string storage, SET/GET/DEL/EXISTS/TYPE/DBSIZE/FLUSHDB/PING, EXPIRE/PEXPIRE/TTL/PTTL/PERSIST, SET EX/PX, automatic expiration cleanup, graceful Ctrl+C shutdown, and GoogleTest unit/integration tests.
 
-Not implemented: disk persistence, concurrent client handling, Redis databases beyond the single in-memory database, and broader Redis options/commands. Expiration uses the process-local monotonic clock and is not preserved across restarts. RESP messages are limited to 64 MiB, arrays to 100,000 elements, and nesting to 64 levels. The server binds to `127.0.0.1`; clients are handled sequentially.
+Not implemented: disk persistence, Redis databases beyond the single in-memory database, and broader Redis options/commands. Expiration uses the process-local monotonic clock and is not preserved across restarts. RESP messages are limited to 64 MiB, arrays to 100,000 elements, and nesting to 64 levels. The server binds to `127.0.0.1`.
 
 The background expiration scan interval is configurable with `expiration_cleanup_interval_ms` in `config/server.conf` and defaults to 100 ms.
+
+Connection handling defaults to 4 worker threads, 100 active clients, and 100 queued connections. These limits are configurable with `worker_threads`, `max_clients`, and `max_pending_connections` in `config/server.conf`. When the pending queue is full or the active-client limit is reached, newly accepted sockets are closed. On shutdown the server stops accepting, signals active handlers, drains queued tasks (which close their sockets without processing commands), and joins all workers. Idle clients are disconnected after five minutes without receiving data; socket send/receive operations have a five-second timeout.
 
 The server reads `config/server.conf` relative to the working directory. Start it from the project root:
 
@@ -94,3 +96,14 @@ $client.Close()
 ```
 
 Only the documented commands are supported; unsupported Redis features are not implied by `redis-cli` connectivity.
+
+## Local concurrency benchmark
+
+With MiniRedis running, build and run the benchmark utility to compare a sequential-client and concurrent-client workload against the same server:
+
+```powershell
+cmake --build build --config Release --target miniredis_benchmark
+.\build\Release\miniredis_benchmark.exe 6379 8 1000
+```
+
+The arguments are port, number of clients, and commands per client. Both modes issue PING on persistent TCP connections and report completed commands, average request/response latency, throughput, and errors. The concurrent mode opens the configured client count simultaneously; the sequential mode uses one connection at a time. Results are local measurements, not general performance claims.

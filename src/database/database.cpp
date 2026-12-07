@@ -14,14 +14,20 @@ Database::Database(std::chrono::milliseconds cleanup_interval)
 }
 
 Database::~Database() {
-    {
-        const std::lock_guard lock(mutex_);
-        stopping_ = true;
-    }
-    cleanup_condition_.notify_one();
-    if (cleanup_thread_.joinable()) {
-        cleanup_thread_.join();
-    }
+    Shutdown();
+}
+
+void Database::Shutdown() {
+    std::call_once(shutdown_once_, [this] {
+        {
+            const std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        cleanup_condition_.notify_one();
+        if (cleanup_thread_.joinable()) {
+            cleanup_thread_.join();
+        }
+    });
 }
 
 void Database::Set(std::string key, std::string value) {

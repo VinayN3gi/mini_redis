@@ -26,6 +26,8 @@ public:
     Database(Database&&) = delete;
     Database& operator=(Database&&) = delete;
 
+    void Shutdown();
+
     void Set(std::string key, std::string value);
     [[nodiscard]] bool Set(std::string key, std::string value,
                            std::chrono::milliseconds ttl);
@@ -56,6 +58,7 @@ private:
     mutable std::unordered_map<std::string, Clock::time_point> expirations_;
     const std::chrono::milliseconds cleanup_interval_;
     std::condition_variable cleanup_condition_;
+    std::once_flag shutdown_once_;
     bool stopping_{false};
     std::thread cleanup_thread_;
 };

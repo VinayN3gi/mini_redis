@@ -32,6 +32,7 @@ target_link_libraries(miniredis_database PUBLIC miniredis_protocol)
 add_library(miniredis_server
     src/server/client_handler.cpp
     src/server/config.cpp
+    src/server/thread_pool.cpp
     src/server/tcp_server.cpp
 )
 target_include_directories(miniredis_server PUBLIC include)
@@ -47,18 +48,25 @@ add_executable(miniredis
 )
 target_link_libraries(miniredis PRIVATE miniredis_server)
 
+add_executable(miniredis_benchmark
+    tests/benchmark/client_benchmark.cpp
+)
+target_link_libraries(miniredis_benchmark PRIVATE ws2_32)
+
 if(MSVC)
     target_compile_options(miniredis_logger PRIVATE /W4 /permissive-)
     target_compile_options(miniredis_protocol PRIVATE /W4 /permissive-)
     target_compile_options(miniredis_database PRIVATE /W4 /permissive-)
     target_compile_options(miniredis_server PRIVATE /W4 /permissive-)
     target_compile_options(miniredis PRIVATE /W4 /permissive-)
+    target_compile_options(miniredis_benchmark PRIVATE /W4 /permissive-)
 else()
     target_compile_options(miniredis_logger PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis_protocol PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis_database PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis_server PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(miniredis_benchmark PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 include(CTest)

@@ -64,13 +64,21 @@ int main() {
         ConsoleControlHandler console_control_handler;
         miniredis::database::Database database{
             std::chrono::milliseconds{config.expiration_cleanup_interval_ms}};
-        miniredis::server::TCPServer server(config.port, logger, database);
+        miniredis::server::TCPServer server(
+            config.port, logger, database, config.worker_threads,
+            config.max_clients, config.max_pending_connections);
         server.Start();
 
         std::cout << "Server port: " << server.GetBoundPort() << '\n';
         std::cout << "Listening on 127.0.0.1:" << server.GetBoundPort() << '\n';
         logger.Info("MiniRedis started successfully.");
-        server.Run(g_shutdown_requested);
+        try {
+            server.Run(g_shutdown_requested);
+        } catch (...) {
+            database.Shutdown();
+            throw;
+        }
+        database.Shutdown();
         logger.Info("MiniRedis shut down cleanly.");
     } catch (const std::exception& error) {
         std::cerr << "MiniRedis failed: " << error.what() << '\n';

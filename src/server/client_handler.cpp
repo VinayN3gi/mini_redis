@@ -6,6 +6,7 @@
 #include "protocol/resp_types.h"
 
 #include <array>
+#include <chrono>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -14,6 +15,7 @@ namespace miniredis::server {
 namespace {
 
 constexpr long kSocketPollMicroseconds = 100000;
+constexpr auto kClientIdleTimeout = std::chrono::minutes{5};
 
 bool ConvertCommand(const protocol::RespValue& value, protocol::Command& command,
                     std::string& error) {
@@ -59,8 +61,14 @@ void ClientHandler::Handle() {
     protocol::RESPParser parser;
     protocol::RESPEncoder encoder;
     database::CommandExecutor executor(database_);
+    auto last_activity = std::chrono::steady_clock::now();
 
     while (!shutdown_requested_.load(std::memory_order_relaxed)) {
+        if (std::chrono::steady_clock::now() - last_activity >=
+            kClientIdleTimeout) {
+            logger_.Warning("Client idle timeout reached; closing connection.");
+            return;
+        }
         fd_set readable_sockets;
         FD_ZERO(&readable_sockets);
         FD_SET(client_socket_, &readable_sockets);
@@ -88,6 +96,7 @@ void ClientHandler::Handle() {
             return;
         }
 
+        last_activity = std::chrono::steady_clock::now();
         pending_data.append(buffer.data(), static_cast<std::size_t>(received));
         std::size_t processed = 0;
         while (processed < pending_data.size()) {

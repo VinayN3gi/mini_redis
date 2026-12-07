@@ -5,14 +5,17 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <initializer_list>
+#include <latch>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 #include <winsock2.h>
 
 namespace {
@@ -167,8 +170,12 @@ private:
 
 class RunningServer {
 public:
-    explicit RunningServer(miniredis::utils::Logger& logger)
-        : server_(0, logger, database_) {
+    explicit RunningServer(miniredis::utils::Logger& logger,
+                           std::size_t worker_threads = 4,
+                           std::size_t max_clients = 100,
+                           std::size_t max_pending_connections = 100)
+        : server_(0, logger, database_, worker_threads, max_clients,
+                  max_pending_connections) {
         server_.Start();
         thread_ = std::thread([this] {
             try {
@@ -195,6 +202,7 @@ public:
         if (thread_.joinable()) {
             thread_.join();
         }
+        database_.Shutdown();
     }
 
     bool HasError() const {
@@ -273,6 +281,72 @@ TEST_F(WinsockTest, ProcessesMultipleRequestsFromOneWrite) {
     EXPECT_FALSE(server.HasError());
 }
 
+TEST_F(WinsockTest, ProcessesCommandsFromMultipleClientsConcurrently) {
+    constexpr std::size_t kClientCount = 8;
+    RunningServer server(logger_, kClientCount, 16, 16);
+    std::latch clients_connected{kClientCount};
+    std::latch start_commands{1};
+    std::latch sets_completed{kClientCount};
+    std::latch start_gets{1};
+    std::atomic<int> errors{0};
+    std::vector<std::thread> clients;
+    clients.reserve(kClientCount);
+
+    for (std::size_t index = 0; index < kClientCount; ++index) {
+        clients.emplace_back([&, index] {
+            bool reported_connected = false;
+            bool reported_set = false;
+            try {
+                TestClient client(server.Port());
+                const std::string value = "client-" + std::to_string(index);
+                clients_connected.count_down();
+                reported_connected = true;
+                start_commands.wait();
+
+                client.SendCommand({"SET", "shared", value});
+                if (client.ReadLine() != "+OK") {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                sets_completed.count_down();
+                reported_set = true;
+                start_gets.wait();
+
+                client.SendCommand({"GET", "shared"});
+                const auto result = client.ReadBulkString();
+                if (!result.has_value() ||
+                    result->rfind("client-", 0) != 0) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            } catch (const std::exception&) {
+                errors.fetch_add(1, std::memory_order_relaxed);
+                if (!reported_connected) {
+                    clients_connected.count_down();
+                }
+                if (!reported_set) {
+                    sets_completed.count_down();
+                }
+            }
+        });
+    }
+
+    clients_connected.wait();
+    start_commands.count_down();
+    sets_completed.wait();
+    start_gets.count_down();
+    for (std::thread& client : clients) {
+        client.join();
+    }
+
+    EXPECT_EQ(errors.load(std::memory_order_relaxed), 0);
+    TestClient verifier(server.Port());
+    verifier.SendCommand({"GET", "shared"});
+    const auto final_value = verifier.ReadBulkString();
+    ASSERT_TRUE(final_value.has_value());
+    EXPECT_TRUE(final_value->rfind("client-", 0) == 0);
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
 TEST_F(WinsockTest, ProcessesARequestFragmentedAcrossWrites) {
     RunningServer server(logger_);
     TestClient client(server.Port());
@@ -309,6 +383,62 @@ TEST_F(WinsockTest, ExpiresKeysThroughTheTcpServer) {
     EXPECT_EQ(client.ReadInteger(), -2);
 
     server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, IdleClientDoesNotBlockOtherClientsAndShutdownClosesIt) {
+    RunningServer server(logger_, 2, 8, 8);
+    TestClient idle_client(server.Port());
+    idle_client.SendCommand({"PING"});
+    EXPECT_EQ(idle_client.ReadLine(), "+PONG");
+
+    TestClient active_client(server.Port());
+    active_client.SendCommand({"PING"});
+    EXPECT_EQ(active_client.ReadLine(), "+PONG");
+
+    server.Stop();
+    EXPECT_THROW(idle_client.ReadLine(), std::runtime_error);
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, EnforcesMaximumClientLimitAndReleasesSlots) {
+    RunningServer server(logger_, 1, 1, 1);
+    {
+        TestClient idle_client(server.Port());
+        idle_client.SendCommand({"PING"});
+        EXPECT_EQ(idle_client.ReadLine(), "+PONG");
+        TestClient rejected_client(server.Port());
+        EXPECT_THROW(rejected_client.ReadLine(), std::runtime_error);
+    }
+    bool slot_released = false;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds{2};
+    while (!slot_released && std::chrono::steady_clock::now() < deadline) {
+        try {
+            TestClient next_client(server.Port());
+            next_client.SendCommand({"PING"});
+            slot_released = next_client.ReadLine() == "+PONG";
+        } catch (const std::runtime_error&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+    }
+    EXPECT_TRUE(slot_released);
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, ClosesAcceptedSocketWhenPendingQueueIsFull) {
+    RunningServer server(logger_, 1, 10, 1);
+    TestClient active_client(server.Port());
+    active_client.SendCommand({"PING"});
+    EXPECT_EQ(active_client.ReadLine(), "+PONG");
+    TestClient queued_client(server.Port());
+    TestClient rejected_client(server.Port());
+
+    EXPECT_THROW(rejected_client.ReadLine(), std::runtime_error);
+    server.Stop();
+    EXPECT_THROW(active_client.ReadLine(), std::runtime_error);
+    EXPECT_THROW(queued_client.ReadLine(), std::runtime_error);
     EXPECT_FALSE(server.HasError());
 }
 
