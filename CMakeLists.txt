@@ -21,13 +21,18 @@ add_library(miniredis_protocol
 )
 target_include_directories(miniredis_protocol PUBLIC include)
 
+add_library(miniredis_storage
+    src/storage/wal.cpp
+)
+target_include_directories(miniredis_storage PUBLIC include)
+
 add_library(miniredis_database
     src/database/command_executor.cpp
     src/database/database.cpp
     src/database/hash_store.cpp
 )
 target_include_directories(miniredis_database PUBLIC include)
-target_link_libraries(miniredis_database PUBLIC miniredis_protocol)
+target_link_libraries(miniredis_database PUBLIC miniredis_protocol miniredis_storage)
 
 add_library(miniredis_server
     src/server/client_handler.cpp
@@ -40,6 +45,7 @@ target_link_libraries(miniredis_server PUBLIC
     miniredis_database
     miniredis_logger
     miniredis_protocol
+    miniredis_storage
     ws2_32
 )
 
@@ -56,6 +62,7 @@ target_link_libraries(miniredis_benchmark PRIVATE ws2_32)
 if(MSVC)
     target_compile_options(miniredis_logger PRIVATE /W4 /permissive-)
     target_compile_options(miniredis_protocol PRIVATE /W4 /permissive-)
+    target_compile_options(miniredis_storage PRIVATE /W4 /permissive-)
     target_compile_options(miniredis_database PRIVATE /W4 /permissive-)
     target_compile_options(miniredis_server PRIVATE /W4 /permissive-)
     target_compile_options(miniredis PRIVATE /W4 /permissive-)
@@ -63,6 +70,7 @@ if(MSVC)
 else()
     target_compile_options(miniredis_logger PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis_protocol PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(miniredis_storage PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis_database PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis_server PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(miniredis PRIVATE -Wall -Wextra -Wpedantic)

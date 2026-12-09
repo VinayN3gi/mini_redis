@@ -1,11 +1,14 @@
 #pragma once
 
 #include "database/hash_store.h"
+#include "storage/wal.h"
 
 #include <chrono>
 #include <cstddef>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -18,7 +21,9 @@ namespace miniredis::database {
 class Database {
 public:
     explicit Database(
-        std::chrono::milliseconds cleanup_interval = std::chrono::milliseconds{100});
+        std::chrono::milliseconds cleanup_interval =
+            std::chrono::milliseconds{100},
+        std::unique_ptr<storage::WriteAheadLog> wal = nullptr);
     ~Database();
 
     Database(const Database&) = delete;
@@ -27,6 +32,8 @@ public:
     Database& operator=(Database&&) = delete;
 
     void Shutdown();
+    [[nodiscard]] const std::optional<storage::WalRecoveryStats>&
+    RecoveryStats() const noexcept;
 
     void Set(std::string key, std::string value);
     [[nodiscard]] bool Set(std::string key, std::string value,
@@ -49,8 +56,10 @@ private:
                                              Clock::time_point now) const;
     [[nodiscard]] bool TryGetExpiration(Clock::time_point now,
                                         std::chrono::milliseconds ttl,
-                                        Clock::time_point& expiration) const;
+                                        Clock::time_point& expiration,
+                                        std::int64_t& expiration_unix_ms) const;
     void RemoveExpiredLocked(Clock::time_point now) const;
+    void ReplayRecord(const storage::WalRecord& record);
     void ExpirationWorker();
 
     mutable std::mutex mutex_;
@@ -59,8 +68,11 @@ private:
     const std::chrono::milliseconds cleanup_interval_;
     std::condition_variable cleanup_condition_;
     std::once_flag shutdown_once_;
+    std::exception_ptr shutdown_error_;
     bool stopping_{false};
     std::thread cleanup_thread_;
+    std::unique_ptr<storage::WriteAheadLog> wal_;
+    std::optional<storage::WalRecoveryStats> recovery_stats_;
 };
 
 }  // namespace miniredis::database

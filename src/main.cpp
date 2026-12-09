@@ -5,7 +5,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <windows.h>
 
@@ -62,8 +64,35 @@ int main() {
         logger.Initialize(config.log_level);
 
         ConsoleControlHandler console_control_handler;
+        std::unique_ptr<miniredis::storage::WriteAheadLog> wal;
+        if (config.wal_enabled) {
+            wal = std::make_unique<miniredis::storage::WriteAheadLog>(
+                config.wal_path, config.wal_sync_policy,
+                config.wal_max_record_size);
+        }
         miniredis::database::Database database{
-            std::chrono::milliseconds{config.expiration_cleanup_interval_ms}};
+            std::chrono::milliseconds{config.expiration_cleanup_interval_ms},
+            std::move(wal)};
+        if (database.RecoveryStats().has_value()) {
+            const miniredis::storage::WalRecoveryStats& stats =
+                *database.RecoveryStats();
+            logger.Info(
+                "WAL recovery completed: records=" +
+                std::to_string(stats.records_processed) +
+                ", SET=" + std::to_string(stats.set_operations) +
+                ", DEL=" + std::to_string(stats.delete_operations) +
+                ", FLUSHDB=" + std::to_string(stats.flushdb_operations) +
+                ", incomplete_trailing_record=" +
+                (stats.incomplete_trailing_record ? "true" : "false") +
+                ", corrupted_trailing_record=" +
+                (stats.corrupted_trailing_record ? "true" : "false") + ".");
+            if (stats.incomplete_trailing_record ||
+                stats.corrupted_trailing_record) {
+                logger.Warning(
+                    "WAL recovery discarded an incomplete or corrupted "
+                    "trailing record.");
+            }
+        }
         miniredis::server::TCPServer server(
             config.port, logger, database, config.worker_threads,
             config.max_clients, config.max_pending_connections);
@@ -75,8 +104,14 @@ int main() {
         try {
             server.Run(g_shutdown_requested);
         } catch (...) {
-            database.Shutdown();
-            throw;
+            const std::exception_ptr server_error = std::current_exception();
+            try {
+                database.Shutdown();
+            } catch (const std::exception& shutdown_error) {
+                logger.Error("Database shutdown failed: " +
+                             std::string(shutdown_error.what()));
+            }
+            std::rethrow_exception(server_error);
         }
         database.Shutdown();
         logger.Info("MiniRedis shut down cleanly.");

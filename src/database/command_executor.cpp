@@ -67,6 +67,15 @@ CommandExecutor::CommandExecutor(Database& database) : database_(database) {}
 
 protocol::RespValue CommandExecutor::Execute(
     const protocol::Command& command) const {
+    try {
+        return ExecuteCommand(command);
+    } catch (const storage::WalError&) {
+        return Error("MISCONF MiniRedis is unable to persist writes to the WAL");
+    }
+}
+
+protocol::RespValue CommandExecutor::ExecuteCommand(
+    const protocol::Command& command) const {
     if (command.empty()) {
         return Error("ERR empty command");
     }

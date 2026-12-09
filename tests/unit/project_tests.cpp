@@ -13,6 +13,13 @@ TEST(ConfigurationTest, DefaultsMatchServerConfiguration) {
     EXPECT_EQ(config.expiration_cleanup_interval_ms, 100);
     EXPECT_EQ(config.log_level, miniredis::utils::LogLevel::Info);
     EXPECT_EQ(config.data_directory, std::filesystem::path{"./data"});
+    EXPECT_TRUE(config.wal_enabled);
+    EXPECT_EQ(config.wal_path,
+              std::filesystem::path{"data/appendonly.aof"});
+    EXPECT_EQ(config.wal_sync_policy,
+              miniredis::storage::WalSyncPolicy::Always);
+    EXPECT_EQ(config.wal_max_record_size,
+              miniredis::storage::kDefaultMaximumWalRecordSize);
 }
 
 TEST(ConfigurationTest, LoadsValuesFromServerConfigFile) {
@@ -26,6 +33,13 @@ TEST(ConfigurationTest, LoadsValuesFromServerConfigFile) {
     EXPECT_EQ(config.expiration_cleanup_interval_ms, 100);
     EXPECT_EQ(config.log_level, miniredis::utils::LogLevel::Info);
     EXPECT_EQ(config.data_directory, std::filesystem::path{"./data"});
+    EXPECT_TRUE(config.wal_enabled);
+    EXPECT_EQ(config.wal_path,
+              std::filesystem::path{"data/appendonly.aof"});
+    EXPECT_EQ(config.wal_sync_policy,
+              miniredis::storage::WalSyncPolicy::Always);
+    EXPECT_EQ(config.wal_max_record_size,
+              miniredis::storage::kDefaultMaximumWalRecordSize);
 }
 
 TEST(LoggerTest, CanBeInitializedAtConfiguredLogLevel) {

@@ -1,5 +1,6 @@
 #include "database/database.h"
 #include "server/tcp_server.h"
+#include "storage/wal.h"
 
 #include <gtest/gtest.h>
 
@@ -8,9 +9,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <initializer_list>
 #include <latch>
 #include <optional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,6 +22,32 @@
 #include <winsock2.h>
 
 namespace {
+
+class TemporaryDirectory {
+public:
+    TemporaryDirectory() {
+        static std::atomic_uint64_t sequence{0};
+        const auto stamp = std::chrono::steady_clock::now()
+                               .time_since_epoch()
+                               .count();
+        path_ = std::filesystem::temp_directory_path() /
+                ("miniredis-server-test-" + std::to_string(stamp) + "-" +
+                 std::to_string(sequence.fetch_add(1)));
+        std::filesystem::create_directories(path_);
+    }
+
+    ~TemporaryDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+    }
+
+    std::filesystem::path WalPath() const {
+        return path_ / "appendonly.aof";
+    }
+
+private:
+    std::filesystem::path path_;
+};
 
 class TestClient {
 public:
@@ -174,16 +203,22 @@ public:
                            std::size_t worker_threads = 4,
                            std::size_t max_clients = 100,
                            std::size_t max_pending_connections = 100)
-        : server_(0, logger, database_, worker_threads, max_clients,
+        : owned_database_(std::make_unique<miniredis::database::Database>()),
+          database_(owned_database_.get()),
+          server_(0, logger, *database_, worker_threads, max_clients,
                   max_pending_connections) {
-        server_.Start();
-        thread_ = std::thread([this] {
-            try {
-                server_.Run(shutdown_requested_);
-            } catch (...) {
-                server_error_ = std::current_exception();
-            }
-        });
+        Start();
+    }
+
+    RunningServer(miniredis::utils::Logger& logger,
+                  miniredis::database::Database& database,
+                  std::size_t worker_threads = 4,
+                  std::size_t max_clients = 100,
+                  std::size_t max_pending_connections = 100)
+        : database_(&database),
+          server_(0, logger, *database_, worker_threads, max_clients,
+                  max_pending_connections) {
+        Start();
     }
 
     ~RunningServer() {
@@ -202,7 +237,7 @@ public:
         if (thread_.joinable()) {
             thread_.join();
         }
-        database_.Shutdown();
+        database_->Shutdown();
     }
 
     bool HasError() const {
@@ -210,8 +245,20 @@ public:
     }
 
 private:
+    void Start() {
+        server_.Start();
+        thread_ = std::thread([this] {
+            try {
+                server_.Run(shutdown_requested_);
+            } catch (...) {
+                server_error_ = std::current_exception();
+            }
+        });
+    }
+
     std::atomic_bool shutdown_requested_{false};
-    miniredis::database::Database database_;
+    std::unique_ptr<miniredis::database::Database> owned_database_;
+    miniredis::database::Database* database_;
     miniredis::server::TCPServer server_;
     std::thread thread_;
     std::exception_ptr server_error_;
@@ -262,6 +309,55 @@ TEST_F(WinsockTest, HandlesMultipleSequentialClients) {
     miniredis::server::TCPServer restarted(server.Port(), logger_,
                                            restarted_database);
     EXPECT_NO_THROW(restarted.Start());
+}
+
+TEST_F(WinsockTest, RecoversWalBeforeAcceptingClientCommands) {
+    TemporaryDirectory directory;
+    {
+        miniredis::database::Database initial(
+            std::chrono::milliseconds{5},
+            std::make_unique<miniredis::storage::WriteAheadLog>(
+                directory.WalPath(),
+                miniredis::storage::WalSyncPolicy::Always, 1024 * 1024));
+        initial.Set("before-start", "recovered");
+        initial.Shutdown();
+    }
+
+    miniredis::database::Database recovered(
+        std::chrono::milliseconds{5},
+        std::make_unique<miniredis::storage::WriteAheadLog>(
+            directory.WalPath(), miniredis::storage::WalSyncPolicy::Always,
+            1024 * 1024));
+    ASSERT_TRUE(recovered.RecoveryStats().has_value());
+    ASSERT_EQ(recovered.RecoveryStats()->records_processed, 1);
+    RunningServer server(logger_, recovered);
+    TestClient client(server.Port());
+    client.SendCommand({"GET", "before-start"});
+
+    EXPECT_EQ(client.ReadBulkString(),
+              std::optional<std::string>{"recovered"});
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, ReturnsAnErrorWhenWalAppendFails) {
+    TemporaryDirectory directory;
+    miniredis::database::Database database(
+        std::chrono::milliseconds{5},
+        std::make_unique<miniredis::storage::WriteAheadLog>(
+            directory.WalPath(), miniredis::storage::WalSyncPolicy::Always,
+            1024 * 1024));
+    database.Shutdown();
+    RunningServer server(logger_, database);
+    TestClient client(server.Port());
+    client.SendCommand({"SET", "not-written", "value"});
+
+    EXPECT_EQ(
+        client.ReadLine(),
+        "-MISCONF MiniRedis is unable to persist writes to the WAL");
+    EXPECT_FALSE(database.Get("not-written").has_value());
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
 }
 
 TEST_F(WinsockTest, ProcessesMultipleRequestsFromOneWrite) {

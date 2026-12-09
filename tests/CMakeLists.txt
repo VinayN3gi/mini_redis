@@ -14,6 +14,8 @@ add_executable(miniredis_tests
     unit/resp_tests.cpp
     unit/thread_pool_tests.cpp
     unit/tcp_server_tests.cpp
+    unit/wal_tests.cpp
+    unit/persistence_tests.cpp
 )
 target_link_libraries(miniredis_tests PRIVATE miniredis_server GTest::gtest_main)
 

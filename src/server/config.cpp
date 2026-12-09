@@ -124,6 +124,40 @@ ServerConfig LoadServerConfig(const std::filesystem::path& file_path) {
                 throw std::runtime_error("data_directory cannot be empty.");
             }
             config.data_directory = std::string(value);
+        } else if (key == "wal_enabled") {
+            if (value == "true") {
+                config.wal_enabled = true;
+            } else if (value == "false") {
+                config.wal_enabled = false;
+            } else {
+                throw std::runtime_error(
+                    "wal_enabled must be either true or false on line " +
+                    std::to_string(line_number) + ".");
+            }
+        } else if (key == "wal_path") {
+            if (value.empty()) {
+                throw std::runtime_error("wal_path cannot be empty.");
+            }
+            config.wal_path = std::string(value);
+        } else if (key == "wal_sync_policy") {
+            if (value == "always") {
+                config.wal_sync_policy = storage::WalSyncPolicy::Always;
+            } else if (value == "everysec") {
+                config.wal_sync_policy = storage::WalSyncPolicy::EverySecond;
+            } else {
+                throw std::runtime_error(
+                    "wal_sync_policy must be always or everysec on line " +
+                    std::to_string(line_number) + ".");
+            }
+        } else if (key == "wal_max_record_size") {
+            const unsigned int size =
+                ParseUnsigned(value, "wal_max_record_size", line_number);
+            if (size < storage::kMinimumWalRecordSize ||
+                size > storage::kDefaultMaximumWalRecordSize) {
+                throw std::runtime_error(
+                    "wal_max_record_size must be between 16 and 67108864.");
+            }
+            config.wal_max_record_size = size;
         } else {
             throw std::runtime_error("Unknown configuration key on line " +
                                      std::to_string(line_number) + ".");

@@ -13,6 +13,9 @@ public:
         const protocol::Command& command) const;
 
 private:
+    [[nodiscard]] protocol::RespValue ExecuteCommand(
+        const protocol::Command& command) const;
+
     Database& database_;
 };
 
