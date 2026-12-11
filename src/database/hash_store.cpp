@@ -28,6 +28,15 @@ std::size_t HashStore::Size() const noexcept {
     return values_.size();
 }
 
+std::vector<std::pair<std::string, std::string>> HashStore::Entries() const {
+    std::vector<std::pair<std::string, std::string>> entries;
+    entries.reserve(values_.size());
+    for (const auto& [key, value] : values_) {
+        entries.emplace_back(key, value);
+    }
+    return entries;
+}
+
 void HashStore::Clear() noexcept {
     values_.clear();
 }

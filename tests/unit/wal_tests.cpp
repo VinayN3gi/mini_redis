@@ -42,6 +42,49 @@ using miniredis::storage::WalRecord;
 using miniredis::storage::WalSyncPolicy;
 using miniredis::storage::WriteAheadLog;
 
+void AppendU16(std::vector<unsigned char>& bytes, std::uint16_t value) {
+    bytes.push_back(static_cast<unsigned char>(value));
+    bytes.push_back(static_cast<unsigned char>(value >> 8));
+}
+
+void AppendU32(std::vector<unsigned char>& bytes, std::uint32_t value) {
+    for (unsigned int shift = 0; shift < 32; shift += 8) {
+        bytes.push_back(static_cast<unsigned char>(value >> shift));
+    }
+}
+
+std::uint32_t TestCrc32(const std::vector<unsigned char>& bytes) {
+    std::uint32_t crc = 0xffffffffU;
+    for (const unsigned char byte : bytes) {
+        crc ^= byte;
+        for (unsigned int bit = 0; bit < 8; ++bit) {
+            const std::uint32_t mask = 0U - (crc & 1U);
+            crc = (crc >> 1) ^ (0xedb88320U & mask);
+        }
+    }
+    return ~crc;
+}
+
+std::vector<unsigned char> MakeLegacySetRecord(const std::string& key,
+                                                const std::string& value) {
+    std::vector<unsigned char> bytes{'M', 'R', 'W', 'L'};
+    AppendU32(bytes, 0);
+    AppendU16(bytes, 1);
+    bytes.push_back(static_cast<unsigned char>(WalOperation::Set));
+    bytes.push_back(0);
+    AppendU32(bytes, static_cast<std::uint32_t>(key.size()));
+    AppendU32(bytes, static_cast<std::uint32_t>(value.size()));
+    bytes.insert(bytes.end(), key.begin(), key.end());
+    bytes.insert(bytes.end(), value.begin(), value.end());
+    const auto size = static_cast<std::uint32_t>(bytes.size() + 4);
+    for (unsigned int index = 0; index < 4; ++index) {
+        bytes[4 + index] =
+            static_cast<unsigned char>(size >> (index * 8));
+    }
+    AppendU32(bytes, TestCrc32(bytes));
+    return bytes;
+}
+
 TEST(WriteAheadLogTest, AppendsAndRecoversRecordsInOrder) {
     TemporaryDirectory directory;
     const auto path = directory.Path() / "appendonly.aof";
@@ -75,6 +118,87 @@ TEST(WriteAheadLogTest, AppendsAndRecoversRecordsInOrder) {
     EXPECT_EQ(records[3].operation, WalOperation::FlushDatabase);
     reopened.StartSyncWorker();
     reopened.Shutdown();
+}
+
+TEST(WriteAheadLogTest, RecoversLegacyVersionOneRecords) {
+    TemporaryDirectory directory;
+    const auto path = directory.Path() / "legacy.aof";
+    const auto record = MakeLegacySetRecord("old", "format");
+    {
+        std::ofstream output(path, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(record.data()),
+                     static_cast<std::streamsize>(record.size()));
+    }
+
+    WriteAheadLog wal(path, WalSyncPolicy::Always, 1024);
+    std::vector<WalRecord> recovered;
+    const auto stats =
+        wal.Recover([&recovered](const WalRecord& value) {
+            recovered.push_back(value);
+        });
+
+    ASSERT_EQ(stats.records_processed, 1);
+    ASSERT_EQ(recovered.size(), 1);
+    EXPECT_EQ(recovered[0].sequence, 1);
+    EXPECT_EQ(recovered[0].key, "old");
+    EXPECT_EQ(recovered[0].value, "format");
+    wal.StartSyncWorker();
+    wal.Shutdown();
+}
+
+TEST(WriteAheadLogTest, SkipsRecordsCoveredBySnapshotSequence) {
+    TemporaryDirectory directory;
+    const auto path = directory.Path() / "sequence.aof";
+    {
+        WriteAheadLog wal(path, WalSyncPolicy::Always, 1024);
+        static_cast<void>(wal.Recover([](const WalRecord&) {}));
+        wal.StartSyncWorker();
+        wal.Append(WalRecord{WalOperation::Set, "one", "1", std::nullopt});
+        wal.Append(WalRecord{WalOperation::Set, "two", "2", std::nullopt});
+        wal.Append(WalRecord{WalOperation::Delete, "one", {}, std::nullopt});
+        wal.Shutdown();
+    }
+
+    WriteAheadLog wal(path, WalSyncPolicy::Always, 1024);
+    std::vector<WalRecord> replayed;
+    const auto stats = wal.Recover(
+        1, [&replayed](const WalRecord& record) { replayed.push_back(record); });
+
+    EXPECT_EQ(stats.records_skipped, 1);
+    EXPECT_EQ(stats.records_replayed, 2);
+    ASSERT_EQ(replayed.size(), 2);
+    EXPECT_EQ(replayed[0].sequence, 2);
+    EXPECT_EQ(replayed[1].sequence, 3);
+    wal.StartSyncWorker();
+    wal.Shutdown();
+}
+
+TEST(WriteAheadLogTest, PrunesOnlyRecordsCoveredBySnapshotSequence) {
+    TemporaryDirectory directory;
+    const auto path = directory.Path() / "prune.aof";
+    {
+        WriteAheadLog wal(path, WalSyncPolicy::Always, 1024);
+        static_cast<void>(wal.Recover([](const WalRecord&) {}));
+        wal.StartSyncWorker();
+        wal.Append(WalRecord{WalOperation::Set, "one", "1", std::nullopt});
+        wal.Append(WalRecord{WalOperation::Set, "two", "2", std::nullopt});
+        wal.Append(WalRecord{WalOperation::Delete, "one", {}, std::nullopt});
+        wal.PruneThrough(1);
+        wal.Shutdown();
+    }
+
+    WriteAheadLog wal(path, WalSyncPolicy::Always, 1024);
+    std::vector<WalRecord> replayed;
+    const auto stats = wal.Recover(
+        1, [&replayed](const WalRecord& record) { replayed.push_back(record); });
+
+    EXPECT_EQ(stats.records_processed, 2);
+    EXPECT_EQ(stats.records_replayed, 2);
+    ASSERT_EQ(replayed.size(), 2);
+    EXPECT_EQ(replayed[0].sequence, 2);
+    EXPECT_EQ(replayed[1].sequence, 3);
+    wal.StartSyncWorker();
+    wal.Shutdown();
 }
 
 TEST(WriteAheadLogTest, RecoversAnEmptyFile) {
@@ -219,13 +343,13 @@ TEST(WriteAheadLogTest, DetectsAnUnsupportedTrailingRecordVersion) {
     {
         std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
         file.seekp(8);
-        file.put(2);
+        file.put(3);
     }
 
     WriteAheadLog wal(path, WalSyncPolicy::Always, 1024);
     EXPECT_THROW(static_cast<void>(wal.Recover([](const WalRecord&) {})),
                  miniredis::storage::WalError);
-    EXPECT_EQ(std::filesystem::file_size(path), 16);
+    EXPECT_EQ(std::filesystem::file_size(path), 24);
 }
 
 TEST(WriteAheadLogTest, RejectsOversizedRecordsWithoutPoisoningTheLog) {

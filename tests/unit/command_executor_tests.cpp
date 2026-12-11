@@ -4,10 +4,37 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <chrono>
+#include <filesystem>
 #include <initializer_list>
+#include <memory>
 #include <string>
 
 namespace {
+
+class TemporaryDirectory {
+public:
+    TemporaryDirectory() {
+        path_ = std::filesystem::temp_directory_path() /
+                ("miniredis-save-command-" +
+                 std::to_string(std::chrono::steady_clock::now()
+                                    .time_since_epoch()
+                                    .count()));
+        std::filesystem::create_directories(path_);
+    }
+
+    ~TemporaryDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+    }
+
+    const std::filesystem::path& Path() const noexcept {
+        return path_;
+    }
+
+private:
+    std::filesystem::path path_;
+};
 
 class CommandExecutorTest : public testing::Test {
 protected:
@@ -207,6 +234,35 @@ TEST_F(CommandExecutorTest, RejectsInvalidExpirationArgumentsAndSetOptions) {
         conflicting_options.data));
     EXPECT_TRUE(std::holds_alternative<miniredis::protocol::RespError>(
         missing_set_option_value.data));
+}
+
+TEST_F(CommandExecutorTest, SaveRequiresSnapshotConfiguration) {
+    const auto result = Run({"SAVE"});
+
+    ASSERT_TRUE(
+        std::holds_alternative<miniredis::protocol::RespError>(result.data));
+    EXPECT_EQ(std::get<miniredis::protocol::RespError>(result.data).message,
+              "ERR snapshot failed: Snapshots are not enabled.");
+}
+
+TEST(CommandExecutorSnapshotTest, SaveCreatesSnapshotSynchronously) {
+    TemporaryDirectory directory;
+    const auto path = directory.Path() / "dump.rdb";
+    miniredis::database::Database database(
+        std::chrono::milliseconds{5}, nullptr,
+        std::make_unique<miniredis::storage::SnapshotStore>(path));
+    miniredis::database::CommandExecutor executor(database);
+    database.Set("key", "value");
+
+    const auto result = executor.Execute({"SAVE"});
+
+    ASSERT_TRUE(std::holds_alternative<
+                miniredis::protocol::RespSimpleString>(result.data));
+    EXPECT_EQ(
+        std::get<miniredis::protocol::RespSimpleString>(result.data).value,
+        "OK");
+    EXPECT_TRUE(std::filesystem::exists(path));
+    database.Shutdown();
 }
 
 }  // namespace

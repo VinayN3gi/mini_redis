@@ -13,7 +13,7 @@
 namespace miniredis::storage {
 
 inline constexpr std::size_t kDefaultMaximumWalRecordSize = 67108864;
-inline constexpr std::size_t kMinimumWalRecordSize = 16;
+inline constexpr std::size_t kMinimumWalRecordSize = 24;
 
 enum class WalSyncPolicy {
     Always,
@@ -31,6 +31,7 @@ struct WalRecord {
     std::string key;
     std::string value;
     std::optional<std::int64_t> expiration_unix_ms;
+    std::uint64_t sequence{0};
 };
 
 struct WalRecoveryStats {
@@ -38,6 +39,8 @@ struct WalRecoveryStats {
     std::uint64_t set_operations{0};
     std::uint64_t delete_operations{0};
     std::uint64_t flushdb_operations{0};
+    std::uint64_t records_replayed{0};
+    std::uint64_t records_skipped{0};
     bool incomplete_trailing_record{false};
     bool corrupted_trailing_record{false};
 };
@@ -60,8 +63,13 @@ public:
 
     [[nodiscard]] WalRecoveryStats Recover(
         const std::function<void(const WalRecord&)>& replay);
+    [[nodiscard]] WalRecoveryStats Recover(
+        std::uint64_t snapshot_sequence,
+        const std::function<void(const WalRecord&)>& replay);
     void StartSyncWorker();
-    void Append(const WalRecord& record);
+    std::uint64_t Append(const WalRecord& record);
+    [[nodiscard]] std::uint64_t LastSequence() const;
+    void PruneThrough(std::uint64_t sequence);
     void Shutdown();
 
 private:

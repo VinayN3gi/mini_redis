@@ -1,6 +1,7 @@
 #pragma once
 
-#include "database/hash_store.h"
+#include "storage/snapshot.h"
+#include "storage/storage_engine.h"
 #include "storage/wal.h"
 
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,10 +22,18 @@ namespace miniredis::database {
 
 class Database {
 public:
+    using SnapshotErrorHandler = std::function<void(std::string)>;
+
     explicit Database(
         std::chrono::milliseconds cleanup_interval =
             std::chrono::milliseconds{100},
-        std::unique_ptr<storage::WriteAheadLog> wal = nullptr);
+        std::unique_ptr<storage::WriteAheadLog> wal = nullptr,
+        std::unique_ptr<storage::SnapshotStore> snapshots = nullptr,
+        bool periodic_snapshots_enabled = false,
+        std::chrono::seconds snapshot_interval = std::chrono::seconds{300},
+        bool snapshot_on_shutdown = false,
+        SnapshotErrorHandler snapshot_error_handler = {},
+        storage::StorageEngineOptions storage_options = {});
     ~Database();
 
     Database(const Database&) = delete;
@@ -34,6 +44,9 @@ public:
     void Shutdown();
     [[nodiscard]] const std::optional<storage::WalRecoveryStats>&
     RecoveryStats() const noexcept;
+    [[nodiscard]] const storage::SnapshotRecoveryInfo& SnapshotRecovery() const
+        noexcept;
+    void SaveSnapshot();
 
     void Set(std::string key, std::string value);
     [[nodiscard]] bool Set(std::string key, std::string value,
@@ -60,10 +73,15 @@ private:
                                         std::int64_t& expiration_unix_ms) const;
     void RemoveExpiredLocked(Clock::time_point now) const;
     void ReplayRecord(const storage::WalRecord& record);
+    void ReplaySnapshotRecord(const storage::SnapshotRecord& record,
+                              std::uint64_t sequence);
+    [[nodiscard]] std::uint64_t AppendRecordLocked(
+        const storage::WalRecord& record);
+    void SnapshotWorker();
+    void ReportSnapshotError(std::string message) const noexcept;
     void ExpirationWorker();
 
     mutable std::mutex mutex_;
-    mutable HashStore store_;
     mutable std::unordered_map<std::string, Clock::time_point> expirations_;
     const std::chrono::milliseconds cleanup_interval_;
     std::condition_variable cleanup_condition_;
@@ -71,8 +89,22 @@ private:
     std::exception_ptr shutdown_error_;
     bool stopping_{false};
     std::thread cleanup_thread_;
+    std::condition_variable snapshot_condition_;
+    std::mutex snapshot_wait_mutex_;
+    std::mutex snapshot_operation_mutex_;
+    bool snapshot_stopping_{false};
+    std::thread snapshot_thread_;
+    storage::StorageEngine engine_;
     std::unique_ptr<storage::WriteAheadLog> wal_;
+    std::unique_ptr<storage::SnapshotStore> snapshots_;
     std::optional<storage::WalRecoveryStats> recovery_stats_;
+    storage::SnapshotRecoveryInfo snapshot_recovery_;
+    mutable std::unordered_map<std::string, std::int64_t> expiration_unix_ms_;
+    std::uint64_t last_sequence_{0};
+    const bool periodic_snapshots_enabled_;
+    const std::chrono::seconds snapshot_interval_;
+    const bool snapshot_on_shutdown_;
+    SnapshotErrorHandler snapshot_error_handler_;
 };
 
 }  // namespace miniredis::database

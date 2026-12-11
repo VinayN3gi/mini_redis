@@ -1,12 +1,15 @@
 #include "database/command_executor.h"
 #include "database/database.h"
+#include "storage/snapshot.h"
 #include "storage/wal.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -37,6 +40,10 @@ public:
         return path_ / "appendonly.aof";
     }
 
+    const std::filesystem::path& Path() const noexcept {
+        return path_;
+    }
+
 private:
     std::filesystem::path path_;
 };
@@ -45,6 +52,22 @@ std::unique_ptr<miniredis::storage::WriteAheadLog> MakeWal(
     const std::filesystem::path& path) {
     return std::make_unique<miniredis::storage::WriteAheadLog>(
         path, miniredis::storage::WalSyncPolicy::Always, 1024 * 1024);
+}
+
+std::unique_ptr<miniredis::storage::SnapshotStore> MakeSnapshots(
+    const std::filesystem::path& path) {
+    return std::make_unique<miniredis::storage::SnapshotStore>(path);
+}
+
+miniredis::storage::StorageEngineOptions MakeStorage(
+    const std::filesystem::path& directory,
+    std::size_t memtable_max_bytes = 1) {
+    miniredis::storage::StorageEngineOptions options;
+    options.sstable_directory = directory;
+    options.memtable_max_bytes = memtable_max_bytes;
+    options.max_immutable_memtables = 2;
+    options.maximum_record_size = 1024 * 1024;
+    return options;
 }
 
 TEST(DatabasePersistenceTest, RecoversSetOverwriteDeleteAndFlushOperations) {
@@ -209,6 +232,352 @@ TEST(DatabasePersistenceTest, DropsRecordsForSetTtlThatExpiredBeforeRecovery) {
         5ms, MakeWal(directory.WalPath()));
     EXPECT_FALSE(recovered.Exists("expired"));
     EXPECT_EQ(recovered.TtlMilliseconds("expired"), -2);
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, ReplaysWritesAfterSnapshotSequence) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+        database.Set("before", "snapshot");
+        database.SaveSnapshot();
+        database.Set("after", "snapshot");
+        database.Shutdown();
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+    EXPECT_EQ(recovered.Get("before"),
+              std::optional<std::string>{"snapshot"});
+    EXPECT_EQ(recovered.Get("after"),
+              std::optional<std::string>{"snapshot"});
+    ASSERT_TRUE(recovered.RecoveryStats().has_value());
+    EXPECT_EQ(recovered.RecoveryStats()->records_skipped, 1);
+    EXPECT_EQ(recovered.RecoveryStats()->records_replayed, 1);
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, ReplaysFlushDatabaseAfterSnapshot) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+        database.Set("before", "snapshot");
+        database.SaveSnapshot();
+        database.Clear();
+        database.Set("after", "flush");
+        database.Shutdown();
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+    EXPECT_FALSE(recovered.Get("before").has_value());
+    EXPECT_EQ(recovered.Get("after"), std::optional<std::string>{"flush"});
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, FallsBackToBackupAndReplaysPrunedWalTail) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+        database.Set("key", "initial");
+        database.SaveSnapshot();
+        database.Set("key", "updated");
+        ASSERT_TRUE(database.Delete("key"));
+        database.Set("survives", "wal-tail");
+        database.SaveSnapshot();
+        database.Set("after-snapshot", "tail");
+        database.Shutdown();
+    }
+    {
+        std::fstream file(snapshot_path,
+                          std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(file);
+        file.seekg(-1, std::ios::end);
+        char byte = 0;
+        file.read(&byte, 1);
+        ASSERT_TRUE(file);
+        file.seekp(-1, std::ios::end);
+        byte = static_cast<char>(byte ^ 0x40);
+        file.write(&byte, 1);
+        ASSERT_TRUE(file);
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+    EXPECT_TRUE(recovered.SnapshotRecovery().invalid_primary);
+    EXPECT_TRUE(recovered.SnapshotRecovery().used_backup);
+    EXPECT_FALSE(recovered.Get("key").has_value());
+    EXPECT_EQ(recovered.Get("survives"),
+              std::optional<std::string>{"wal-tail"});
+    EXPECT_EQ(recovered.Get("after-snapshot"),
+              std::optional<std::string>{"tail"});
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, SnapshotPreservesTtlAndOmitsExpiredKeys) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+        ASSERT_TRUE(database.Set("retained", "value", 3s));
+        ASSERT_TRUE(database.Set("expired", "value", 70ms));
+        database.SaveSnapshot();
+        database.Shutdown();
+    }
+    std::this_thread::sleep_for(120ms);
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+    EXPECT_GT(recovered.TtlMilliseconds("retained"), 0);
+    EXPECT_LE(recovered.TtlMilliseconds("retained"), 3000);
+    EXPECT_FALSE(recovered.Get("expired").has_value());
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, RefusesEmptyWalWhenOnlySnapshotIsCorrupted) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    miniredis::storage::SnapshotStore snapshots(snapshot_path);
+    static_cast<void>(snapshots.Write({}, 0));
+    {
+        std::fstream file(snapshot_path,
+                          std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(file);
+        file.seekg(-1, std::ios::end);
+        char byte = 0;
+        file.read(&byte, 1);
+        ASSERT_TRUE(file);
+        file.seekp(-1, std::ios::end);
+        file.put(static_cast<char>(byte ^ 0x40));
+        ASSERT_TRUE(file);
+    }
+
+    EXPECT_THROW(
+        miniredis::database::Database(
+            5ms, MakeWal(directory.WalPath()), MakeSnapshots(snapshot_path)),
+        miniredis::storage::SnapshotError);
+    EXPECT_TRUE(std::filesystem::exists(snapshot_path));
+}
+
+TEST(DatabasePersistenceTest, RecoversFromFullWalWhenSnapshotIsCorrupted) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+        database.Set("wal-recovery", "safe");
+        database.SaveSnapshot();
+        database.Shutdown();
+    }
+    {
+        std::fstream file(snapshot_path,
+                          std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(file);
+        file.seekg(-1, std::ios::end);
+        char byte = 0;
+        file.read(&byte, 1);
+        ASSERT_TRUE(file);
+        file.seekp(-1, std::ios::end);
+        file.put(static_cast<char>(byte ^ 0x40));
+        ASSERT_TRUE(file);
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+    EXPECT_TRUE(recovered.SnapshotRecovery().invalid_primary);
+    EXPECT_FALSE(recovered.SnapshotRecovery().metadata.has_value());
+    EXPECT_EQ(recovered.Get("wal-recovery"),
+              std::optional<std::string>{"safe"});
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, ConcurrentWritesRemainConsistentDuringSnapshot) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    miniredis::database::Database database(
+        5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+    for (int index = 0; index < 250; ++index) {
+        database.Set("key-" + std::to_string(index), "initial");
+    }
+
+    std::exception_ptr snapshot_error;
+    std::thread snapshot([&database, &snapshot_error] {
+        try {
+            database.SaveSnapshot();
+        } catch (...) {
+            snapshot_error = std::current_exception();
+        }
+    });
+    std::thread writer([&database] {
+        for (int index = 0; index < 250; ++index) {
+            database.Set("key-" + std::to_string(index), "updated");
+        }
+    });
+    snapshot.join();
+    writer.join();
+    ASSERT_FALSE(snapshot_error);
+    database.Shutdown();
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), MakeSnapshots(snapshot_path));
+    for (int index = 0; index < 250; ++index) {
+        EXPECT_EQ(recovered.Get("key-" + std::to_string(index)),
+                  std::optional<std::string>{"updated"});
+    }
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, PeriodicSnapshotWorkerCreatesAndStopsCleanly) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    miniredis::database::Database database(
+        5ms, nullptr, MakeSnapshots(snapshot_path), true, 1s, false);
+    database.Set("key", "value");
+
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (!std::filesystem::exists(snapshot_path) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(10ms);
+    }
+    EXPECT_TRUE(std::filesystem::exists(snapshot_path));
+    EXPECT_NO_THROW(database.Shutdown());
+}
+
+TEST(DatabasePersistenceTest, RecoversFlushedSstablesAndNewerWalRecords) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto sstable_directory = directory.Path() / "sstables";
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+            MakeStorage(sstable_directory));
+        database.Set("flushed", "old");
+        database.Set("flushed", "new");
+        database.Set("removed", "value");
+        ASSERT_TRUE(database.Delete("removed"));
+        database.Set("tail", "wal");
+        database.Shutdown();
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+        MakeStorage(sstable_directory));
+    EXPECT_EQ(recovered.Get("flushed"), std::optional<std::string>{"new"});
+    EXPECT_FALSE(recovered.Get("removed").has_value());
+    EXPECT_EQ(recovered.Get("tail"), std::optional<std::string>{"wal"});
+    ASSERT_TRUE(recovered.RecoveryStats().has_value());
+    EXPECT_GE(recovered.RecoveryStats()->records_skipped, 4);
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, FlushDatabaseHidesKeysInExistingSstables) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto sstable_directory = directory.Path() / "sstables";
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+            MakeStorage(sstable_directory));
+        database.Set("old", "value");
+        database.Set("another", "value");
+        database.Clear();
+        database.Set("new", "value");
+        database.Shutdown();
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+        MakeStorage(sstable_directory));
+    EXPECT_FALSE(recovered.Get("old").has_value());
+    EXPECT_FALSE(recovered.Get("another").has_value());
+    EXPECT_EQ(recovered.Get("new"), std::optional<std::string>{"value"});
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, PreservesTtlWhenValueIsFlushedToSstable) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto sstable_directory = directory.Path() / "sstables";
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+            MakeStorage(sstable_directory));
+        ASSERT_TRUE(database.Set("ttl", "value", 3s));
+        database.Shutdown();
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+        MakeStorage(sstable_directory));
+    EXPECT_GT(recovered.TtlMilliseconds("ttl"), 0);
+    EXPECT_LE(recovered.TtlMilliseconds("ttl"), 3000);
+    EXPECT_EQ(recovered.Get("ttl"), std::optional<std::string>{"value"});
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, RecoversConcurrentWritesAcrossMemtableFlushes) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto sstable_directory = directory.Path() / "sstables";
+    constexpr int kWriters = 4;
+    constexpr int kWritesPerWriter = 25;
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+            MakeStorage(sstable_directory));
+        std::vector<std::thread> writers;
+        for (int writer = 0; writer < kWriters; ++writer) {
+            writers.emplace_back([writer, &database] {
+                for (int index = 0; index < kWritesPerWriter; ++index) {
+                    database.Set(std::to_string(writer) + ":" +
+                                     std::to_string(index),
+                                 "value");
+                }
+            });
+        }
+        for (auto& writer : writers) {
+            writer.join();
+        }
+        database.Shutdown();
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+        MakeStorage(sstable_directory));
+    EXPECT_EQ(recovered.Size(),
+              static_cast<std::size_t>(kWriters * kWritesPerWriter));
+    for (int writer = 0; writer < kWriters; ++writer) {
+        for (int index = 0; index < kWritesPerWriter; ++index) {
+            EXPECT_EQ(recovered.Get(std::to_string(writer) + ":" +
+                                    std::to_string(index)),
+                      std::optional<std::string>{"value"});
+        }
+    }
     recovered.Shutdown();
 }
 

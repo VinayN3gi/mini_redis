@@ -9,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <windows.h>
 
 namespace {
@@ -70,9 +71,45 @@ int main() {
                 config.wal_path, config.wal_sync_policy,
                 config.wal_max_record_size);
         }
+        auto snapshots = std::make_unique<miniredis::storage::SnapshotStore>(
+            config.snapshot_path, config.wal_max_record_size);
+        miniredis::storage::StorageEngineOptions storage_options;
+        storage_options.sstable_directory = config.sstable_directory;
+        storage_options.memtable_max_bytes =
+            static_cast<std::size_t>(config.memtable_max_size_mb) *
+            1024U * 1024U;
+        storage_options.max_immutable_memtables =
+            config.max_immutable_memtables;
+        storage_options.sstable_block_size_bytes =
+            static_cast<std::size_t>(config.sstable_block_size_kb) * 1024U;
+        storage_options.sstable_checksum_enabled =
+            config.sstable_checksum_enabled;
+        storage_options.maximum_record_size = config.wal_max_record_size;
         miniredis::database::Database database{
             std::chrono::milliseconds{config.expiration_cleanup_interval_ms},
-            std::move(wal)};
+            std::move(wal), std::move(snapshots), config.snapshot_enabled,
+            std::chrono::seconds{config.snapshot_interval_seconds},
+            config.snapshot_enabled && config.snapshot_on_shutdown,
+            [&logger](std::string message) {
+                logger.Error(std::move(message));
+            },
+            std::move(storage_options)};
+        if (database.SnapshotRecovery().metadata.has_value()) {
+            const auto& metadata = *database.SnapshotRecovery().metadata;
+            logger.Info(
+                "Snapshot recovery completed: records=" +
+                std::to_string(metadata.record_count) +
+                ", sequence=" + std::to_string(metadata.last_sequence) +
+                ", used_backup=" +
+                (database.SnapshotRecovery().used_backup ? "true" : "false") +
+                ".");
+        }
+        if (database.SnapshotRecovery().invalid_primary ||
+            database.SnapshotRecovery().invalid_backup) {
+            logger.Warning(
+                "An invalid snapshot was preserved; recovery used the next "
+                "valid snapshot or WAL records.");
+        }
         if (database.RecoveryStats().has_value()) {
             const miniredis::storage::WalRecoveryStats& stats =
                 *database.RecoveryStats();
@@ -82,6 +119,8 @@ int main() {
                 ", SET=" + std::to_string(stats.set_operations) +
                 ", DEL=" + std::to_string(stats.delete_operations) +
                 ", FLUSHDB=" + std::to_string(stats.flushdb_operations) +
+                ", replayed=" + std::to_string(stats.records_replayed) +
+                ", skipped=" + std::to_string(stats.records_skipped) +
                 ", incomplete_trailing_record=" +
                 (stats.incomplete_trailing_record ? "true" : "false") +
                 ", corrupted_trailing_record=" +

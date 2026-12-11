@@ -1,5 +1,6 @@
 #include "database/database.h"
 #include "server/tcp_server.h"
+#include "storage/snapshot.h"
 #include "storage/wal.h"
 
 #include <gtest/gtest.h>
@@ -43,6 +44,10 @@ public:
 
     std::filesystem::path WalPath() const {
         return path_ / "appendonly.aof";
+    }
+
+    std::filesystem::path SnapshotPath() const {
+        return path_ / "dump.rdb";
     }
 
 private:
@@ -333,6 +338,44 @@ TEST_F(WinsockTest, RecoversWalBeforeAcceptingClientCommands) {
     RunningServer server(logger_, recovered);
     TestClient client(server.Port());
     client.SendCommand({"GET", "before-start"});
+
+    EXPECT_EQ(client.ReadBulkString(),
+              std::optional<std::string>{"recovered"});
+    server.Stop();
+    EXPECT_FALSE(server.HasError());
+}
+
+TEST_F(WinsockTest, SavesSnapshotAndRestoresItBeforeServingClients) {
+    TemporaryDirectory directory;
+    {
+        miniredis::database::Database database(
+            std::chrono::milliseconds{5},
+            std::make_unique<miniredis::storage::WriteAheadLog>(
+                directory.WalPath(),
+                miniredis::storage::WalSyncPolicy::Always, 1024 * 1024),
+            std::make_unique<miniredis::storage::SnapshotStore>(
+                directory.SnapshotPath()));
+        RunningServer server(logger_, database);
+        TestClient client(server.Port());
+        client.SendCommand({"SET", "server-snapshot", "recovered"});
+        EXPECT_EQ(client.ReadLine(), "+OK");
+        client.SendCommand({"SAVE"});
+        EXPECT_EQ(client.ReadLine(), "+OK");
+        server.Stop();
+        EXPECT_FALSE(server.HasError());
+    }
+
+    miniredis::database::Database recovered(
+        std::chrono::milliseconds{5},
+        std::make_unique<miniredis::storage::WriteAheadLog>(
+            directory.WalPath(), miniredis::storage::WalSyncPolicy::Always,
+            1024 * 1024),
+        std::make_unique<miniredis::storage::SnapshotStore>(
+            directory.SnapshotPath()));
+    ASSERT_TRUE(recovered.SnapshotRecovery().metadata.has_value());
+    RunningServer server(logger_, recovered);
+    TestClient client(server.Port());
+    client.SendCommand({"GET", "server-snapshot"});
 
     EXPECT_EQ(client.ReadBulkString(),
               std::optional<std::string>{"recovered"});

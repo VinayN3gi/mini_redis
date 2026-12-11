@@ -12,6 +12,8 @@ add_executable(miniredis_tests
     unit/database_tests.cpp
     unit/project_tests.cpp
     unit/resp_tests.cpp
+    unit/snapshot_tests.cpp
+    unit/storage_engine_tests.cpp
     unit/thread_pool_tests.cpp
     unit/tcp_server_tests.cpp
     unit/wal_tests.cpp

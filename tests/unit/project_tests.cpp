@@ -20,6 +20,16 @@ TEST(ConfigurationTest, DefaultsMatchServerConfiguration) {
               miniredis::storage::WalSyncPolicy::Always);
     EXPECT_EQ(config.wal_max_record_size,
               miniredis::storage::kDefaultMaximumWalRecordSize);
+    EXPECT_TRUE(config.snapshot_enabled);
+    EXPECT_EQ(config.snapshot_path, std::filesystem::path{"data/dump.rdb"});
+    EXPECT_EQ(config.snapshot_interval_seconds, 300);
+    EXPECT_TRUE(config.snapshot_on_shutdown);
+    EXPECT_EQ(config.memtable_max_size_mb, 64);
+    EXPECT_EQ(config.max_immutable_memtables, 2);
+    EXPECT_EQ(config.sstable_directory,
+              std::filesystem::path{"data/sstables"});
+    EXPECT_EQ(config.sstable_block_size_kb, 4);
+    EXPECT_TRUE(config.sstable_checksum_enabled);
 }
 
 TEST(ConfigurationTest, LoadsValuesFromServerConfigFile) {
@@ -40,6 +50,16 @@ TEST(ConfigurationTest, LoadsValuesFromServerConfigFile) {
               miniredis::storage::WalSyncPolicy::Always);
     EXPECT_EQ(config.wal_max_record_size,
               miniredis::storage::kDefaultMaximumWalRecordSize);
+    EXPECT_TRUE(config.snapshot_enabled);
+    EXPECT_EQ(config.snapshot_path, std::filesystem::path{"data/dump.rdb"});
+    EXPECT_EQ(config.snapshot_interval_seconds, 300);
+    EXPECT_TRUE(config.snapshot_on_shutdown);
+    EXPECT_EQ(config.memtable_max_size_mb, 64);
+    EXPECT_EQ(config.max_immutable_memtables, 2);
+    EXPECT_EQ(config.sstable_directory,
+              std::filesystem::path{"data/sstables"});
+    EXPECT_EQ(config.sstable_block_size_kb, 4);
+    EXPECT_TRUE(config.sstable_checksum_enabled);
 }
 
 TEST(LoggerTest, CanBeInitializedAtConfiguredLogLevel) {

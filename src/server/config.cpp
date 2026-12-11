@@ -155,9 +155,81 @@ ServerConfig LoadServerConfig(const std::filesystem::path& file_path) {
             if (size < storage::kMinimumWalRecordSize ||
                 size > storage::kDefaultMaximumWalRecordSize) {
                 throw std::runtime_error(
-                    "wal_max_record_size must be between 16 and 67108864.");
+                    "wal_max_record_size must be between 24 and 67108864.");
             }
             config.wal_max_record_size = size;
+        } else if (key == "snapshot_enabled") {
+            if (value == "true") {
+                config.snapshot_enabled = true;
+            } else if (value == "false") {
+                config.snapshot_enabled = false;
+            } else {
+                throw std::runtime_error(
+                    "snapshot_enabled must be either true or false on line " +
+                    std::to_string(line_number) + ".");
+            }
+        } else if (key == "snapshot_path") {
+            if (value.empty()) {
+                throw std::runtime_error("snapshot_path cannot be empty.");
+            }
+            config.snapshot_path = std::string(value);
+        } else if (key == "snapshot_interval_seconds") {
+            config.snapshot_interval_seconds =
+                ParseUnsigned(value, "snapshot_interval_seconds", line_number);
+            if (config.snapshot_interval_seconds == 0) {
+                throw std::runtime_error(
+                    "snapshot_interval_seconds must be greater than zero.");
+            }
+        } else if (key == "snapshot_on_shutdown") {
+            if (value == "true") {
+                config.snapshot_on_shutdown = true;
+            } else if (value == "false") {
+                config.snapshot_on_shutdown = false;
+            } else {
+                throw std::runtime_error(
+                    "snapshot_on_shutdown must be either true or false on line " +
+                    std::to_string(line_number) + ".");
+            }
+        } else if (key == "memtable_max_size_mb") {
+            config.memtable_max_size_mb =
+                ParseUnsigned(value, "memtable_max_size_mb", line_number);
+            if (config.memtable_max_size_mb == 0 ||
+                config.memtable_max_size_mb > 4096) {
+                throw std::runtime_error(
+                    "memtable_max_size_mb must be between 1 and 4096.");
+            }
+        } else if (key == "max_immutable_memtables") {
+            config.max_immutable_memtables =
+                ParseUnsigned(value, "max_immutable_memtables", line_number);
+            if (config.max_immutable_memtables == 0 ||
+                config.max_immutable_memtables > 1024) {
+                throw std::runtime_error(
+                    "max_immutable_memtables must be between 1 and 1024.");
+            }
+        } else if (key == "sstable_directory") {
+            if (value.empty()) {
+                throw std::runtime_error("sstable_directory cannot be empty.");
+            }
+            config.sstable_directory = std::string(value);
+        } else if (key == "sstable_block_size_kb") {
+            config.sstable_block_size_kb =
+                ParseUnsigned(value, "sstable_block_size_kb", line_number);
+            if (config.sstable_block_size_kb == 0 ||
+                config.sstable_block_size_kb > 1024) {
+                throw std::runtime_error(
+                    "sstable_block_size_kb must be between 1 and 1024.");
+            }
+        } else if (key == "sstable_checksum_enabled") {
+            if (value == "true") {
+                config.sstable_checksum_enabled = true;
+            } else if (value == "false") {
+                config.sstable_checksum_enabled = false;
+            } else {
+                throw std::runtime_error(
+                    "sstable_checksum_enabled must be either true or false "
+                    "on line " +
+                    std::to_string(line_number) + ".");
+            }
         } else {
             throw std::runtime_error("Unknown configuration key on line " +
                                      std::to_string(line_number) + ".");

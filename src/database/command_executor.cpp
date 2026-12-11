@@ -71,6 +71,10 @@ protocol::RespValue CommandExecutor::Execute(
         return ExecuteCommand(command);
     } catch (const storage::WalError&) {
         return Error("MISCONF MiniRedis is unable to persist writes to the WAL");
+    } catch (const storage::SnapshotError& error) {
+        return Error("ERR snapshot failed: " + std::string(error.what()));
+    } catch (const storage::StorageError&) {
+        return Error("MISCONF MiniRedis storage engine is unavailable");
     }
 }
 
@@ -163,6 +167,14 @@ protocol::RespValue CommandExecutor::ExecuteCommand(
             return Error("ERR syntax error");
         }
         database_.Clear();
+        return SimpleString("OK");
+    }
+
+    if (name == "SAVE") {
+        if (command.size() != 1) {
+            return WrongArgumentCount(command.front());
+        }
+        database_.SaveSnapshot();
         return SimpleString("OK");
     }
 

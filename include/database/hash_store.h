@@ -5,6 +5,8 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace miniredis::database {
 
@@ -15,6 +17,8 @@ public:
     [[nodiscard]] bool Delete(std::string_view key);
     [[nodiscard]] bool Exists(std::string_view key) const;
     [[nodiscard]] std::size_t Size() const noexcept;
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> Entries()
+        const;
     void Clear() noexcept;
 
 private:
