@@ -47,6 +47,8 @@ public:
     [[nodiscard]] const storage::SnapshotRecoveryInfo& SnapshotRecovery() const
         noexcept;
     void SaveSnapshot();
+    [[nodiscard]] storage::StorageStats StorageStatistics() const;
+    [[nodiscard]] bool CompactStorageNow();
 
     void Set(std::string key, std::string value);
     [[nodiscard]] bool Set(std::string key, std::string value,

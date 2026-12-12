@@ -32,6 +32,9 @@ public:
     [[nodiscard]] const std::filesystem::path& Path() const noexcept;
     [[nodiscard]] bool ChecksumsEnabled() const noexcept;
     [[nodiscard]] std::vector<std::string> Keys() const;
+    [[nodiscard]] std::vector<StorageRecord> Records() const;
+    [[nodiscard]] const std::string& SmallestKey() const noexcept;
+    [[nodiscard]] const std::string& LargestKey() const noexcept;
 
 private:
     struct IndexEntry {
@@ -45,6 +48,8 @@ private:
     std::size_t maximum_record_size_;
     bool checksums_enabled_{true};
     std::map<std::string, IndexEntry, std::less<>> index_;
+    std::string smallest_key_;
+    std::string largest_key_;
 };
 
 }  // namespace miniredis::storage

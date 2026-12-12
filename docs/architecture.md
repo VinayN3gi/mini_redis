@@ -51,11 +51,43 @@ WAL
 
 Mutations receive increasing sequence numbers under the database mutex. The WAL record is appended and meets the configured durability policy before the same sequence is applied to the active memtable. Once the approximate active-memtable memory usage reaches `memtable_max_size_mb`, the table is frozen and queued for background flush. The queue is bounded by `max_immutable_memtables`; when full, writers wait until a flush finishes. A flush writes and syncs a uniquely named SSTable, validates it with the reader, and atomically commits a new checksummed manifest before the table is treated as durable metadata. A failure retains the immutable records and reports an error; WAL contents are retained for recovery.
 
-The version-1 SSTable format is little-endian. Its 48-byte `MRST` header stores format version, table identifier, minimum and maximum record sequence, record count, checksum setting, and header CRC32. Records are strictly sorted by key and contain a 29-byte fixed header (record length, key/value lengths, sequence, absolute Unix-millisecond expiration, and tombstone/baseline flags), binary-safe key/value bytes, and a CRC32. Lengths are validated against the configured record limit before memory allocation. The version-1 `MRMF` manifest stores covered and clear sequence numbers and explicit SSTable descriptors, protected by CRC32. Recovery never loads arbitrary `.sst` files; it opens only manifest-listed tables and verifies their headers, checksums, ordering, and sequence ranges.
+The version-1 SSTable format is little-endian. Its 48-byte `MRST` header stores format version, table identifier, minimum and maximum record sequence, record count, checksum setting, and header CRC32. Records are strictly sorted by key and contain a 29-byte fixed header (record length, key/value lengths, sequence, absolute Unix-millisecond expiration, and tombstone/baseline flags), binary-safe key/value bytes, and a CRC32. Lengths are validated against the configured record limit before memory allocation. The version-2 `MRMF` manifest stores covered and clear sequence numbers, explicit SSTable descriptors, and each table's level, protected by CRC32. Version-1 manifests are accepted and their tables are treated as Level 0. Recovery never loads arbitrary `.sst` files; it opens only manifest-listed tables and verifies their headers, checksums, ordering, sequence ranges, and non-overlapping higher-level key ranges.
 
 Reads examine active data, the in-flight and queued immutable memtables, and SSTables. The highest applicable sequence wins, independent of physical search order. Tombstones hide older values, expired values are not returned, and a `FLUSHDB` clear-sequence barrier hides all older records in every layer. Snapshot data is restored as a baseline at its snapshot sequence; older SSTable records cannot resurrect keys omitted from that full-state snapshot. WAL replay starts after the maximum of the snapshot sequence and manifest-covered sequence, and finishes before the server accepts clients.
 
-The configuration keys are `memtable_max_size_mb`, `max_immutable_memtables`, `sstable_directory`, `sstable_block_size_kb`, and `sstable_checksum_enabled`. The current reader maintains an in-memory key-to-file-offset index; block-based indexing is not implemented, so the block-size setting is reserved. Compaction, obsolete-table reclamation, bloom filters, and WAL truncation/rotation are intentionally deferred. SSTable files can therefore grow without bound, while the retained WAL provides a recovery fallback.
+The configuration keys for storage are `memtable_max_size_mb`, `max_immutable_memtables`, `sstable_directory`, `sstable_block_size_kb`, and `sstable_checksum_enabled`. The current reader maintains an in-memory key-to-file-offset index; block-based indexing is not implemented, so the block-size setting is reserved.
+
+## Leveled compaction
+
+The compaction flow is:
+
+```text
+Active/Immutable Memtables
+          ↓
+       SSTables
+          ↓
+ Compaction Scheduler
+          ↓
+  SSTable Selection
+          ↓
+   Merge and Cleanup
+          ↓
+  New SSTable Files
+          ↓
+ Atomic Manifest Update
+          ↓
+  Old SSTable Cleanup
+```
+
+Level 0 accepts overlapping flush outputs. Once `level0_file_threshold` is met, the strategy chooses a bounded group of Level 0 files and every overlapping Level 1 file. It publishes the merged key range as Level 1, which remains non-overlapping. If Level 1's total bytes exceed `level1_max_size_mb`, Level 1 files are merged with all overlapping Level 2 files. Compaction input count is bounded by `max_compaction_input_files`; if a safe range merge needs more inputs than that limit, the strategy defers it. The scheduler is one joined worker, wakes after flushes and at `compaction_interval_seconds`, and serializes jobs so input files cannot be selected by overlapping jobs. Reads and writes continue during merge; selected readers remain active until the new manifest commits.
+
+For each key, compaction resolves the highest sequence among selected files and writes at most that selected winner. There are no historical read snapshots in the current database API, so older versions inside the selected set are obsolete. A tombstone is dropped only when no older version can remain in an unselected SSTable, any active/immutable/in-flight memtable, or the latest committed snapshot baseline. The scheduler pauses compaction while snapshot I/O is in progress and records snapshot keys after commit; this prevents a later restart from restoring an older value from a snapshot whose WAL tail is already covered by the manifest. An expired value follows the same rule: it is dropped when no older value can reappear; otherwise its expiry timestamp is preserved as the winner to keep older data hidden. Live expiration metadata is always copied as the original absolute Unix-millisecond deadline.
+
+Compaction synchronizes and validates each uniquely named output SSTable before updating the manifest. The primary manifest is atomically replaced using Windows `ReplaceFileW`; a synchronized backup copy is refreshed only after the primary commit. Input files are not deleted until both manifest references are safe to remove. A crash before commit leaves the old manifest and inputs authoritative; unreferenced output files are cleaned during startup. A crash after commit leaves the new manifest authoritative; files still referenced by a valid backup are kept until a later safe cleanup. Failure before commit leaves the input set untouched and records the error in storage statistics.
+
+`Database::StorageStatistics()` exposes total active table count, per-level counts, on-disk SSTable usage, completed/failed jobs, records processed/discarded, tombstones retained/removed, and bytes reclaimed. These counters are process-local and reset at restart; the project does not add an `INFO STORAGE` command.
+
+Compaction settings are `compaction_enabled`, `compaction_strategy` (currently only `leveled`), `level0_file_threshold`, `level1_max_size_mb`, `max_compaction_input_files`, `compaction_interval_seconds`, and `tombstone_cleanup_enabled`. Compaction materializes selected input records in memory, supports only Levels 0–2, and has no block cache or bloom filters. Level 2 can grow without a further level, and input ranges that cannot fit under the configured input cap remain uncompacted. The WAL remains unpruned for recovery safety.
 
 For persistent mutations, the request path is:
 

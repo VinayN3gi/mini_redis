@@ -206,6 +206,10 @@ SSTableReader::SSTableReader(std::filesystem::path path,
         index_.emplace(
             record.key,
             IndexEntry{position, record_size, record.sequence});
+        if (!has_previous_key) {
+            smallest_key_ = record.key;
+        }
+        largest_key_ = record.key;
         actual_minimum = std::min(actual_minimum, record.sequence);
         actual_maximum = std::max(actual_maximum, record.sequence);
         position += record_size;
@@ -262,6 +266,27 @@ std::vector<std::string> SSTableReader::Keys() const {
         keys.push_back(key);
     }
     return keys;
+}
+
+std::vector<StorageRecord> SSTableReader::Records() const {
+    std::vector<StorageRecord> records;
+    records.reserve(index_.size());
+    for (const std::string& key : Keys()) {
+        auto record = Get(key);
+        if (!record.has_value()) {
+            throw StorageError("SSTable key disappeared while reading records.");
+        }
+        records.push_back(std::move(*record));
+    }
+    return records;
+}
+
+const std::string& SSTableReader::SmallestKey() const noexcept {
+    return smallest_key_;
+}
+
+const std::string& SSTableReader::LargestKey() const noexcept {
+    return largest_key_;
 }
 
 }  // namespace miniredis::storage

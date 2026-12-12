@@ -67,6 +67,8 @@ miniredis::storage::StorageEngineOptions MakeStorage(
     options.memtable_max_bytes = memtable_max_bytes;
     options.max_immutable_memtables = 2;
     options.maximum_record_size = 1024 * 1024;
+    options.compaction_enabled = false;
+    options.compaction_interval = std::chrono::seconds{3600};
     return options;
 }
 
@@ -578,6 +580,92 @@ TEST(DatabasePersistenceTest, RecoversConcurrentWritesAcrossMemtableFlushes) {
                       std::optional<std::string>{"value"});
         }
     }
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, RecoversAfterManualCompactionAndWalCoverage) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto sstable_directory = directory.Path() / "sstables";
+    {
+        auto options = MakeStorage(sstable_directory);
+        options.level0_file_threshold = 2;
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path), nullptr, false, 300s, false, {},
+            options);
+        database.Set("key", "old");
+        database.Set("other", "value");
+        database.Set("key", "new");
+        ASSERT_TRUE(database.Delete("other"));
+        database.Set("filler", "value");
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (database.StorageStatistics().sstable_count_by_level[0] < 4 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        ASSERT_GE(database.StorageStatistics().sstable_count_by_level[0], 4);
+        ASSERT_TRUE(database.CompactStorageNow());
+        EXPECT_EQ(database.Get("key"), std::optional<std::string>{"new"});
+        EXPECT_FALSE(database.Get("other").has_value());
+        database.Shutdown();
+    }
+
+    auto options = MakeStorage(sstable_directory);
+    options.level0_file_threshold = 2;
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path), nullptr, false, 300s, false, {}, options);
+    EXPECT_EQ(recovered.Get("key"), std::optional<std::string>{"new"});
+    EXPECT_FALSE(recovered.Get("other").has_value());
+    EXPECT_EQ(recovered.StorageStatistics().sstable_count_by_level[1], 1);
+    ASSERT_TRUE(recovered.RecoveryStats().has_value());
+    EXPECT_GE(recovered.RecoveryStats()->records_skipped, 4);
+    recovered.Shutdown();
+}
+
+TEST(DatabasePersistenceTest, CompactionRetainsTombstoneNeededBySnapshotRecovery) {
+    using namespace std::chrono_literals;
+    TemporaryDirectory directory;
+    const auto wal_path = directory.WalPath();
+    const auto snapshot_path = directory.Path() / "dump.rdb";
+    const auto sstable_directory = directory.Path() / "sstables";
+    auto options = MakeStorage(sstable_directory);
+    options.level0_file_threshold = 2;
+    {
+        miniredis::database::Database database(
+            5ms, MakeWal(wal_path),
+            std::make_unique<miniredis::storage::SnapshotStore>(snapshot_path),
+            false, 300s, false, {}, options);
+        database.Set("key", "before-snapshot");
+        database.SaveSnapshot();
+        ASSERT_TRUE(database.Delete("key"));
+        database.Set("filler-1", "value");
+        database.Set("filler-2", "value");
+        database.Set("filler-3", "value");
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (database.StorageStatistics().sstable_count_by_level[0] < 4 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        ASSERT_GE(database.StorageStatistics().sstable_count_by_level[0], 4);
+        ASSERT_TRUE(database.CompactStorageNow());
+        EXPECT_EQ(database.StorageStatistics().tombstones_retained, 1);
+        EXPECT_EQ(database.StorageStatistics().tombstones_removed, 0);
+        EXPECT_FALSE(database.Get("key").has_value());
+        database.Shutdown();
+    }
+
+    miniredis::database::Database recovered(
+        5ms, MakeWal(wal_path),
+        std::make_unique<miniredis::storage::SnapshotStore>(snapshot_path),
+        false, 300s, false, {}, options);
+    EXPECT_FALSE(recovered.Get("key").has_value());
+    EXPECT_EQ(recovered.Get("filler-1"),
+              std::optional<std::string>{"value"});
     recovered.Shutdown();
 }
 

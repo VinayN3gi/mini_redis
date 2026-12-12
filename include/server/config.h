@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <cstddef>
+#include <string>
 
 namespace miniredis::server {
 
@@ -30,6 +31,13 @@ struct ServerConfig {
     std::filesystem::path sstable_directory{"data/sstables"};
     unsigned int sstable_block_size_kb{4};
     bool sstable_checksum_enabled{true};
+    bool compaction_enabled{true};
+    std::string compaction_strategy{"leveled"};
+    unsigned int level0_file_threshold{4};
+    unsigned int level1_max_size_mb{256};
+    unsigned int max_compaction_input_files{8};
+    unsigned int compaction_interval_seconds{30};
+    bool tombstone_cleanup_enabled{true};
 };
 
 ServerConfig LoadServerConfig(const std::filesystem::path& file_path);

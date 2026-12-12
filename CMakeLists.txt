@@ -22,6 +22,8 @@ add_library(miniredis_protocol
 target_include_directories(miniredis_protocol PUBLIC include)
 
 add_library(miniredis_storage
+    src/storage/compaction.cpp
+    src/storage/compaction_strategy.cpp
     src/storage/immutable_memtable.cpp
     src/storage/memtable.cpp
     src/storage/snapshot.cpp

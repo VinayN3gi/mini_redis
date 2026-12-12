@@ -3,6 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+
 TEST(ConfigurationTest, DefaultsMatchServerConfiguration) {
     const miniredis::server::ServerConfig config{};
 
@@ -30,6 +34,13 @@ TEST(ConfigurationTest, DefaultsMatchServerConfiguration) {
               std::filesystem::path{"data/sstables"});
     EXPECT_EQ(config.sstable_block_size_kb, 4);
     EXPECT_TRUE(config.sstable_checksum_enabled);
+    EXPECT_TRUE(config.compaction_enabled);
+    EXPECT_EQ(config.compaction_strategy, "leveled");
+    EXPECT_EQ(config.level0_file_threshold, 4);
+    EXPECT_EQ(config.level1_max_size_mb, 256);
+    EXPECT_EQ(config.max_compaction_input_files, 8);
+    EXPECT_EQ(config.compaction_interval_seconds, 30);
+    EXPECT_TRUE(config.tombstone_cleanup_enabled);
 }
 
 TEST(ConfigurationTest, LoadsValuesFromServerConfigFile) {
@@ -60,6 +71,32 @@ TEST(ConfigurationTest, LoadsValuesFromServerConfigFile) {
               std::filesystem::path{"data/sstables"});
     EXPECT_EQ(config.sstable_block_size_kb, 4);
     EXPECT_TRUE(config.sstable_checksum_enabled);
+    EXPECT_TRUE(config.compaction_enabled);
+    EXPECT_EQ(config.compaction_strategy, "leveled");
+    EXPECT_EQ(config.level0_file_threshold, 4);
+    EXPECT_EQ(config.level1_max_size_mb, 256);
+    EXPECT_EQ(config.max_compaction_input_files, 8);
+    EXPECT_EQ(config.compaction_interval_seconds, 30);
+    EXPECT_TRUE(config.tombstone_cleanup_enabled);
+}
+
+TEST(ConfigurationTest, RejectsUnsupportedCompactionStrategy) {
+    const auto path =
+        std::filesystem::temp_directory_path() /
+        ("miniredis-invalid-compaction-" +
+         std::to_string(std::chrono::steady_clock::now()
+                            .time_since_epoch()
+                            .count()) +
+         ".conf");
+    {
+        std::ofstream config(path);
+        ASSERT_TRUE(config);
+        config << "compaction_strategy=universal\n";
+    }
+
+    EXPECT_THROW(miniredis::server::LoadServerConfig(path), std::runtime_error);
+    std::error_code error;
+    std::filesystem::remove(path, error);
 }
 
 TEST(LoggerTest, CanBeInitializedAtConfiguredLogLevel) {

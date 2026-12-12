@@ -7,6 +7,15 @@
 #include <vector>
 
 namespace miniredis::database {
+namespace {
+
+storage::StorageEngineOptions DeferCompactionUntilRecovery(
+    storage::StorageEngineOptions options) {
+    options.defer_compaction_until_recovery = true;
+    return options;
+}
+
+}  // namespace
 
 Database::Database(std::chrono::milliseconds cleanup_interval,
                    std::unique_ptr<storage::WriteAheadLog> wal,
@@ -17,7 +26,9 @@ Database::Database(std::chrono::milliseconds cleanup_interval,
                    SnapshotErrorHandler snapshot_error_handler,
                    storage::StorageEngineOptions storage_options)
     : cleanup_interval_(cleanup_interval),
-      engine_(std::move(storage_options)), wal_(std::move(wal)),
+      engine_(
+          DeferCompactionUntilRecovery(std::move(storage_options))),
+      wal_(std::move(wal)),
       snapshots_(std::move(snapshots)),
       periodic_snapshots_enabled_(periodic_snapshots_enabled),
       snapshot_interval_(snapshot_interval),
@@ -89,6 +100,7 @@ Database::Database(std::chrono::milliseconds cleanup_interval,
         throw storage::SnapshotError(
             "No valid snapshot or complete WAL history is available.");
     }
+    engine_.StartCompaction();
     if (wal_) {
         wal_->StartSyncWorker();
     }
@@ -189,28 +201,42 @@ void Database::SaveSnapshot() {
     }
     const std::lock_guard snapshot_lock(snapshot_operation_mutex_);
     std::vector<storage::SnapshotRecord> records;
+    std::vector<std::string> snapshot_keys;
     std::uint64_t sequence = 0;
-    {
-        const std::lock_guard lock(mutex_);
-        const Clock::time_point now = Clock::now();
-        RemoveExpiredLocked(now);
-        const auto entries = engine_.Entries();
-        records.reserve(entries.size());
-        for (const storage::StorageRecord& entry : entries) {
-            const std::string& key = entry.key;
-            records.push_back(storage::SnapshotRecord{
-                key, entry.value,
-                entry.expiration_unix_ms});
-        }
-        sequence = last_sequence_;
-    }
-
     try {
-        static_cast<void>(snapshots_->Write(records, sequence));
-    } catch (const std::exception& error) {
-        throw storage::SnapshotError(error.what());
-    }
+        {
+            const std::lock_guard lock(mutex_);
+            const Clock::time_point now = Clock::now();
+            RemoveExpiredLocked(now);
+            const auto entries = engine_.Entries();
+            records.reserve(entries.size());
+            snapshot_keys.reserve(entries.size());
+            for (const storage::StorageRecord& entry : entries) {
+                records.push_back(storage::SnapshotRecord{
+                    entry.key, entry.value, entry.expiration_unix_ms});
+                snapshot_keys.push_back(entry.key);
+            }
+            sequence = last_sequence_;
+            engine_.BeginSnapshot(sequence, snapshot_keys);
+        }
 
+        static_cast<void>(snapshots_->Write(records, sequence));
+        engine_.CommitSnapshot();
+    } catch (const std::exception& error) {
+        engine_.AbortSnapshot();
+        throw storage::SnapshotError(error.what());
+    } catch (...) {
+        engine_.AbortSnapshot();
+        throw storage::SnapshotError("Unknown snapshot failure.");
+    }
+}
+
+storage::StorageStats Database::StorageStatistics() const {
+    return engine_.Stats();
+}
+
+bool Database::CompactStorageNow() {
+    return engine_.CompactNow();
 }
 
 void Database::Set(std::string key, std::string value) {

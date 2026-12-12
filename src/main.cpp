@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -85,6 +86,18 @@ int main() {
         storage_options.sstable_checksum_enabled =
             config.sstable_checksum_enabled;
         storage_options.maximum_record_size = config.wal_max_record_size;
+        storage_options.compaction_enabled = config.compaction_enabled;
+        storage_options.level0_file_threshold =
+            config.level0_file_threshold;
+        storage_options.level1_max_size_bytes =
+            static_cast<std::uint64_t>(config.level1_max_size_mb) *
+            1024U * 1024U;
+        storage_options.max_compaction_input_files =
+            config.max_compaction_input_files;
+        storage_options.compaction_interval =
+            std::chrono::seconds{config.compaction_interval_seconds};
+        storage_options.tombstone_cleanup_enabled =
+            config.tombstone_cleanup_enabled;
         miniredis::database::Database database{
             std::chrono::milliseconds{config.expiration_cleanup_interval_ms},
             std::move(wal), std::move(snapshots), config.snapshot_enabled,

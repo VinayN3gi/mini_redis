@@ -230,6 +230,66 @@ ServerConfig LoadServerConfig(const std::filesystem::path& file_path) {
                     "on line " +
                     std::to_string(line_number) + ".");
             }
+        } else if (key == "compaction_enabled") {
+            if (value == "true") {
+                config.compaction_enabled = true;
+            } else if (value == "false") {
+                config.compaction_enabled = false;
+            } else {
+                throw std::runtime_error(
+                    "compaction_enabled must be either true or false on line " +
+                    std::to_string(line_number) + ".");
+            }
+        } else if (key == "compaction_strategy") {
+            if (value != "leveled") {
+                throw std::runtime_error(
+                    "compaction_strategy must be leveled on line " +
+                    std::to_string(line_number) + ".");
+            }
+            config.compaction_strategy = value;
+        } else if (key == "level0_file_threshold") {
+            config.level0_file_threshold =
+                ParseUnsigned(value, "level0_file_threshold", line_number);
+            if (config.level0_file_threshold < 2 ||
+                config.level0_file_threshold > 1024) {
+                throw std::runtime_error(
+                    "level0_file_threshold must be between 2 and 1024.");
+            }
+        } else if (key == "level1_max_size_mb") {
+            config.level1_max_size_mb =
+                ParseUnsigned(value, "level1_max_size_mb", line_number);
+            if (config.level1_max_size_mb == 0 ||
+                config.level1_max_size_mb > 1048576) {
+                throw std::runtime_error(
+                    "level1_max_size_mb must be between 1 and 1048576.");
+            }
+        } else if (key == "max_compaction_input_files") {
+            config.max_compaction_input_files =
+                ParseUnsigned(value, "max_compaction_input_files", line_number);
+            if (config.max_compaction_input_files < 2 ||
+                config.max_compaction_input_files > 128) {
+                throw std::runtime_error(
+                    "max_compaction_input_files must be between 2 and 128.");
+            }
+        } else if (key == "compaction_interval_seconds") {
+            config.compaction_interval_seconds = ParseUnsigned(
+                value, "compaction_interval_seconds", line_number);
+            if (config.compaction_interval_seconds == 0 ||
+                config.compaction_interval_seconds > 86400) {
+                throw std::runtime_error(
+                    "compaction_interval_seconds must be between 1 and 86400.");
+            }
+        } else if (key == "tombstone_cleanup_enabled") {
+            if (value == "true") {
+                config.tombstone_cleanup_enabled = true;
+            } else if (value == "false") {
+                config.tombstone_cleanup_enabled = false;
+            } else {
+                throw std::runtime_error(
+                    "tombstone_cleanup_enabled must be either true or false "
+                    "on line " +
+                    std::to_string(line_number) + ".");
+            }
         } else {
             throw std::runtime_error("Unknown configuration key on line " +
                                      std::to_string(line_number) + ".");

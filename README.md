@@ -107,9 +107,9 @@ The storage engine buffers sorted, sequence-numbered records in an active memtab
 
 Reads examine the active memtable, in-flight and queued immutable memtables, and manifest-listed SSTables. The highest visible sequence wins; tombstones hide older values, and absolute Unix-millisecond expiration timestamps are checked at read and recovery time. `FLUSHDB` advances a persisted clear-sequence barrier so old SSTable contents cannot reappear.
 
-SSTables use a version-1 little-endian `MRST` format: a 48-byte header stores the table id, minimum/maximum sequence, record count, checksum setting, and header CRC32. Sorted records have a 29-byte fixed header (record/key/value lengths, sequence, optional expiration, and flags), key/value bytes, and a CRC32. Lengths are bounded before allocation. The `MRMF` manifest records the sequence coverage, clear sequence, and explicit SSTable filenames and metadata; recovery validates the manifest and each listed table and ignores unlisted files. Manifest updates use a synchronized temporary file and Windows atomic replacement with a backup manifest.
+SSTables use a version-1 little-endian `MRST` format: a 48-byte header stores the table id, minimum/maximum sequence, record count, checksum setting, and header CRC32. Sorted records have a 29-byte fixed header (record/key/value lengths, sequence, optional expiration, and flags), key/value bytes, and a CRC32. Lengths are bounded before allocation. The version-2 `MRMF` manifest records sequence coverage, clear sequence, explicit SSTable filenames, metadata, and levels; version-1 manifests are read as Level 0. Recovery validates the manifest and each listed table and ignores unlisted files. Manifest updates use synchronized temporary files and Windows atomic replacement with a synchronized backup.
 
-Startup loads manifest-listed SSTables, restores the latest valid snapshot, and replays WAL records newer than the greatest covered sequence. Snapshot records form a baseline at the snapshot sequence; older SSTable versions are hidden. SSTables are not compacted or removed in this phase, and the WAL is not truncated. The reader currently builds an in-memory key index; `sstable_block_size_kb` is reserved for later block-based indexing. There is no compaction, bloom filter, block cache, or WAL segment rotation yet.
+Startup loads manifest-listed SSTables, restores the latest valid snapshot, and replays WAL records newer than the greatest covered sequence. Snapshot records form a baseline at the snapshot sequence; older SSTable versions are hidden. A background leveled compaction worker merges overlapping files, retains the newest version per key, safely removes obsolete tombstones/expired values, and reclaims files after manifest commit. The WAL is not truncated. The reader currently builds an in-memory key index; `sstable_block_size_kb` is reserved for later block-based indexing. There is no bloom filter, block cache, or WAL segment rotation yet.
 
 Configure the LSM storage in `config/server.conf`:
 
@@ -119,7 +119,22 @@ max_immutable_memtables=2
 sstable_directory=data/sstables
 sstable_block_size_kb=4
 sstable_checksum_enabled=true
+compaction_enabled=true
+compaction_strategy=leveled
+level0_file_threshold=4
+level1_max_size_mb=256
+max_compaction_input_files=8
+compaction_interval_seconds=30
+tombstone_cleanup_enabled=true
 ```
+
+Level 0 may contain overlapping SSTables. Compaction selects a bounded group of Level 0 files and every overlapping Level 1 file, then writes a non-overlapping Level 1 range. When Level 1 exceeds `level1_max_size_mb`, it is merged with overlapping Level 2 files. If a safe range merge would exceed `max_compaction_input_files`, that job is deferred. Only the `leveled` strategy is supported.
+
+Compaction merges the selected input records by key and sequence number. It retains the newest selected value, including absolute TTL metadata. Tombstones and expired winners are discarded only when no older version exists in an unselected SSTable, active/immutable memtable, or committed snapshot baseline; otherwise they remain to prevent stale values from reappearing. Compaction pauses while a snapshot is being committed, then protects keys present in that snapshot from later tombstone removal. Live expiration metadata is always copied as the original absolute Unix-millisecond deadline. There are no historical read snapshots, so older versions inside the selected inputs are not retained after their latest version is resolved.
+
+Compaction writes and synchronizes unique SSTables, validates them, and commits a new checksummed manifest before deleting old files. Manifest replacement uses `ReplaceFileW`; the backup is refreshed only after the new primary is committed. Startup preserves files referenced by either valid manifest and removes unreferenced SSTables and temporary files. `Database::StorageStatistics()` exposes table counts by level, on-disk SSTable bytes, compaction job/failure counts, processed/discarded records, tombstone counts, and reclaimed bytes. These counters are runtime statistics and reset on restart; there is no Redis `INFO STORAGE` command.
+
+Compaction processing currently materializes selected inputs in memory, supports only Levels 0–2, and does not use a block cache or bloom filters. A Level 2 range is not promoted further, so Level 2 can grow. If a Level 0/1 range overlaps too many target-level files to fit the configured input cap, it remains uncompacted. Old files are retained until the synchronized backup manifest also references the newly committed table set.
 
 Only one current snapshot and one backup are retained. There is no multi-process file locking, snapshot compression, asynchronous `BGSAVE`, or WAL segment rotation; the snapshot is assembled from an in-memory copy of current entries.
 
